@@ -10,17 +10,22 @@ import org.bukkit.NamespacedKey;
 import org.bukkit.Sound;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.attribute.Attribute;
 import org.bukkit.entity.AbstractSkeleton;
 import org.bukkit.entity.Ageable;
+import org.bukkit.entity.Animals;
+import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.LivingEntity;
+import org.bukkit.entity.Mannequin;
 import org.bukkit.entity.Mob;
 import org.bukkit.entity.Monster;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Projectile;
 import org.bukkit.entity.TextDisplay;
+import org.bukkit.entity.Villager;
 import org.bukkit.entity.Wolf;
 import org.bukkit.entity.Zombie;
 import org.bukkit.event.EventHandler;
@@ -145,6 +150,14 @@ final class Mobs implements Listener {
             for (Entity entity : hub.getEntities()) {
                 if (entity.getScoreboardTags().contains(TAG) || entity.getScoreboardTags().contains("sb-dmg")) {
                     entity.remove();
+                }
+            }
+        }
+        World islandWorld = plugin.islands() != null ? plugin.islands().world() : null;
+        if (islandWorld != null) {
+            for (Entity entity : islandWorld.getEntities()) {
+                if (entity instanceof LivingEntity living) {
+                    islandInit(living);
                 }
             }
         }
@@ -293,34 +306,78 @@ final class Mobs implements Listener {
         return Long.toString(v);
     }
 
-    // ---------- island mobs: same HP nameplate as hub mobs ----------
+    // ---------- island mobs: same combat model as hub/arena ----------
 
     private static final String ISLAND_HP_TAG = "sb_island_hp";
 
-    /** Natural hostiles in the island world, not hub/arena mobs and not ones a player named. */
-    private boolean islandHostile(Entity entity) {
-        if (!(entity instanceof Monster mob) || isMob(mob) || mob.isDead()) {
+    /** Natural island hostiles and animals, not hub/arena mobs, NPCs, minions, guides, villagers, or player-named pets. */
+    private boolean islandCombatant(Entity entity) {
+        if (!(entity instanceof LivingEntity mob) || mob instanceof Player || mob instanceof ArmorStand
+                || mob instanceof Mannequin || mob instanceof Villager || mob instanceof TextDisplay
+                || isMob(mob) || mob.isDead()) {
+            return false;
+        }
+        if (!(mob instanceof Monster || mob instanceof Animals)) {
             return false;
         }
         if (plugin.islands() == null || plugin.islands().world() == null || !mob.getWorld().equals(plugin.islands().world())) {
             return false;
         }
+        for (String tag : mob.getScoreboardTags()) {
+            if (tag.equals("sb-guide") || tag.equals("sb-minion") || tag.equals("sb-holo")
+                    || tag.startsWith("sb-npc") || tag.startsWith("sb-minion:")) {
+                return false;
+            }
+        }
         return mob.customName() == null || mob.getScoreboardTags().contains(ISLAND_HP_TAG);
     }
 
-    /** Island mobs keep vanilla health; shown on the same 5x scale the server uses for their hits on players. */
-    private void islandName(LivingEntity mob) {
-        if (!mob.isValid() || mob.isDead() || !islandHostile(mob)) {
+    /** SkyBlock-scale HP (and melee damage when the mob has an attack attribute) from vanilla values x5. */
+    private void islandInit(LivingEntity mob) {
+        if (!mob.isValid() || mob.isDead() || !islandCombatant(mob)) {
             return;
         }
-        org.bukkit.attribute.AttributeInstance attr = mob.getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH);
-        double max = (attr != null ? attr.getValue() : mob.getHealth()) * 5;
-        double hp = Math.max(0, mob.getHealth()) * 5;
+        PersistentDataContainer data = mob.getPersistentDataContainer();
+        if (data.has(keyMax, PersistentDataType.DOUBLE)) {
+            islandName(mob);
+            return;
+        }
+        org.bukkit.attribute.AttributeInstance health = mob.getAttribute(Attribute.MAX_HEALTH);
+        double vanillaMax = health != null ? health.getValue() : Math.max(1.0, mob.getHealth());
+        if (vanillaMax <= 0) {
+            vanillaMax = 1.0;
+        }
+        double max = Math.max(1, Math.round(vanillaMax * 5));
+        double ratio = Math.max(0, Math.min(1, mob.getHealth() / vanillaMax));
+        double hp = Math.max(0, Math.round(max * ratio));
+        data.set(keyHp, PersistentDataType.DOUBLE, hp);
+        data.set(keyMax, PersistentDataType.DOUBLE, max);
+        org.bukkit.attribute.AttributeInstance attack = mob.getAttribute(Attribute.ATTACK_DAMAGE);
+        if (attack != null && attack.getValue() > 0) {
+            data.set(keyDamage, PersistentDataType.DOUBLE, (double) Math.round(attack.getValue() * 5));
+        }
+        data.set(keyLevel, PersistentDataType.INTEGER, 1);
+        mob.addScoreboardTag(ISLAND_HP_TAG);
+        islandName(mob);
+    }
+
+    private void islandName(LivingEntity mob) {
+        if (!mob.isValid() || mob.isDead() || !islandCombatant(mob)) {
+            return;
+        }
+        PersistentDataContainer data = mob.getPersistentDataContainer();
+        if (!data.has(keyMax, PersistentDataType.DOUBLE)) {
+            islandInit(mob);
+            return;
+        }
+        double max = data.getOrDefault(keyMax, PersistentDataType.DOUBLE, 1.0);
+        double hp = data.getOrDefault(keyHp, PersistentDataType.DOUBLE, 0.0);
+        int level = data.getOrDefault(keyLevel, PersistentDataType.INTEGER, 1);
         String title = java.util.Arrays.stream(mob.getType().name().toLowerCase(java.util.Locale.ROOT).split("_"))
                 .map(w -> w.isEmpty() ? w : Character.toUpperCase(w.charAt(0)) + w.substring(1))
                 .collect(java.util.stream.Collectors.joining(" "));
         Component name = Component.text("[", NamedTextColor.DARK_GRAY)
-                .append(Component.text("Lv1", NamedTextColor.GRAY))
+                .append(Component.text("Lv" + level, NamedTextColor.GRAY))
                 .append(Component.text("] ", NamedTextColor.DARK_GRAY))
                 .append(Component.text(title, NamedTextColor.RED))
                 .append(Component.text(" " + compact(hp), hp > max / 2 ? NamedTextColor.GREEN : NamedTextColor.YELLOW))
@@ -332,33 +389,34 @@ final class Mobs implements Listener {
         mob.setCustomNameVisible(true);
     }
 
-    private void islandNameLater(Entity entity) {
-        if (entity instanceof LivingEntity mob && islandHostile(mob)) {
-            plugin.getServer().getScheduler().runTask(plugin, () -> islandName(mob));
+    private void islandInitLater(Entity entity) {
+        if (entity instanceof LivingEntity mob && islandCombatant(mob)) {
+            plugin.getServer().getScheduler().runTask(plugin, () -> islandInit(mob));
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onIslandSpawn(CreatureSpawnEvent event) {
-        islandNameLater(event.getEntity());
+        islandInitLater(event.getEntity());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onIslandHurt(EntityDamageEvent event) {
-        islandNameLater(event.getEntity());
+        islandInitLater(event.getEntity());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onIslandHeal(EntityRegainHealthEvent event) {
-        islandNameLater(event.getEntity());
+        islandInitLater(event.getEntity());
     }
 
     @EventHandler
     public void onIslandLoad(EntitiesLoadEvent event) {
         for (Entity entity : event.getEntities()) {
-            islandNameLater(entity);
+            islandInitLater(entity);
         }
     }
+
     // ---------- events ----------
 
     @EventHandler(ignoreCancelled = true)
@@ -403,8 +461,15 @@ final class Mobs implements Listener {
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onHit(EntityDamageEvent event) {
-        if (!(event.getEntity() instanceof LivingEntity mob) || !isMob(mob)) {
+        if (!(event.getEntity() instanceof LivingEntity mob)) {
             return;
+        }
+        boolean hub = isMob(mob);
+        if (!hub && !islandCombatant(mob)) {
+            return;
+        }
+        if (!hub) {
+            islandInit(mob);
         }
         EntityDamageEvent.DamageCause cause = event.getCause();
         if (cause == EntityDamageEvent.DamageCause.VOID || cause == EntityDamageEvent.DamageCause.KILL) {
@@ -441,7 +506,11 @@ final class Mobs implements Listener {
                 scale = Math.max(0.2, cooldown * cooldown);
             }
         }
-        Stats.Hit hit = plugin.stats().attack(attacker, type != null && type.undead, scale);
+        boolean undead = type != null ? type.undead
+                : mob instanceof Zombie || mob instanceof AbstractSkeleton
+                || mob.getType() == EntityType.PHANTOM || mob.getType() == EntityType.WITHER
+                || mob.getType() == EntityType.ZOGLIN || mob.getType() == EntityType.SKELETON_HORSE;
+        Stats.Hit hit = plugin.stats().attack(attacker, undead, scale);
         PersistentDataContainer data = mob.getPersistentDataContainer();
         double hp = data.getOrDefault(keyHp, PersistentDataType.DOUBLE, 1.0) - hit.amount();
         double max = data.getOrDefault(keyMax, PersistentDataType.DOUBLE, 1.0);
@@ -454,6 +523,8 @@ final class Mobs implements Listener {
         event.setDamage(0.0);
         if (type != null) {
             name(mob, type, data.getOrDefault(keyLevel, PersistentDataType.INTEGER, type.level), hp, max);
+        } else {
+            islandName(mob);
         }
         if (mob instanceof Mob ai && ai.getTarget() == null) {
             ai.setTarget(attacker);
@@ -489,7 +560,7 @@ final class Mobs implements Listener {
     }
 
     /**
-     * Natural island hostiles: no world drops or vanilla XP orbs (those would skip the bag).
+     * Natural island hostiles and animals: no world drops or vanilla XP orbs (those would skip the bag).
      * Combat XP goes through {@link Stats#addCombatXp} (gas-gated). Loot goes through the bag or stash.
      * Hub and arena tagged mobs stay on {@link #reward}.
      */
@@ -498,7 +569,16 @@ final class Mobs implements Listener {
         if (plugin.islands() == null || plugin.islands().world() == null || !mob.getWorld().equals(plugin.islands().world())) {
             return;
         }
-        if (!(mob instanceof Monster)) {
+        if (!(mob instanceof Monster || mob instanceof Animals)) {
+            return;
+        }
+        for (String tag : mob.getScoreboardTags()) {
+            if (tag.equals("sb-guide") || tag.equals("sb-minion") || tag.equals("sb-holo")
+                    || tag.startsWith("sb-npc") || tag.startsWith("sb-minion:")) {
+                return;
+            }
+        }
+        if (mob.customName() != null && !mob.getScoreboardTags().contains(ISLAND_HP_TAG)) {
             return;
         }
         List<ItemStack> drops = new ArrayList<>(event.getDrops());
