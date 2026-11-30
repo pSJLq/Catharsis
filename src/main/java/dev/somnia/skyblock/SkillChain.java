@@ -50,7 +50,8 @@ final class SkillChain implements Listener {
     private final Map<UUID, Long> hinted = new ConcurrentHashMap<>();
     /** Last successful applyXp submit, so sponsored gas is not spent on a 4 s trickle of tiny batches. */
     private final Map<UUID, Long> lastFlushAt = new ConcurrentHashMap<>();
-    private static final long FLUSH_GAP_MS = 20_000L;
+    /** Same for every player, Booster or not. One skill tx at a time per player; the next goes out this long after the last one. */
+    private static final long FLUSH_GAP_MS = 500L;
     /** Island deed id -> shared collection counters as last read or confirmed onchain. */
     private final Map<Long, long[]> islandCols = new ConcurrentHashMap<>();
 
@@ -616,7 +617,7 @@ final class SkillChain implements Listener {
                     loaded.remove(id);
                     return;
                 }
-                BigInteger balance = plugin.wallets().balanceWei(profile.wallet);
+                BigInteger balance = plugin.wallets().balanceRecent(profile.wallet);
                 if (balance.compareTo(plugin.wallets().gasFeeCap()) < 0 && !plugin.wallets().canSponsor(profile)) {
                     throw new IllegalStateException("Purse has insufficient STT for gas.");
                 }
@@ -639,7 +640,12 @@ final class SkillChain implements Listener {
                     profile.skillTxIsland = island;
                 }
                 Bukkit.getScheduler().runTask(plugin, () -> plugin.profiles().save(profile));
-                resolveInflight(profile, false);
+                try {
+                    // Confirm in this same task so the next batch can leave right after the receipt, not on a later timer tick.
+                    resolveInflight(profile, false);
+                } catch (Exception late) {
+                    retryAt.put(id, System.currentTimeMillis() + 2_000L);
+                }
             } catch (Exception exception) {
                 String why = String.valueOf(exception.getMessage());
                 boolean broke = why.startsWith("Purse has") || why.toLowerCase(java.util.Locale.ROOT).contains("insufficient");
@@ -690,6 +696,7 @@ final class SkillChain implements Listener {
                 changed = true;
             } else if (receipt != null) {
                 plugin.getLogger().warning("Profile batch reverted " + hash + ", keeping it queued.");
+                plugin.wallets().dropGasCache();
                 clearInflight(profile);
                 changed = true;
             } else if (System.currentTimeMillis() - profile.skillTxAt > INFLIGHT_GIVE_UP_MS) {
@@ -725,11 +732,6 @@ final class SkillChain implements Listener {
         }
         hinted.put(player.getUniqueId(), now);
         Profile profile = plugin.profiles().get(player.getUniqueId());
-        if (plugin.wallets().sponsorCapReached(profile)) {
-            player.sendMessage(Component.text(WalletService.sponsorCapMessage(), NamedTextColor.YELLOW));
-            player.sendMessage(Component.text("Your queued skill XP is saved and is sent as soon as you can pay gas.", NamedTextColor.GRAY));
-            return;
-        }
         player.sendMessage(Component.text("Your skill XP is saved and waiting to go onchain, but your game purse has no STT for gas.", NamedTextColor.YELLOW));
         player.sendMessage(Component.text("Top up with /deposit. Your queued progress is sent as soon as STT arrives.", NamedTextColor.GRAY));
     }

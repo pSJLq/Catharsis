@@ -48,8 +48,13 @@
     }).join("") + "</div>";
   }
 
+  function count(value) {
+    return value == null ? "…" : Number(value).toLocaleString("en-US");
+  }
+
   function paintHome(data, filter) {
     var actions = data.actions || [];
+    var totals = data.totals || {};
     if (filter) {
       var q = filter.toLowerCase();
       actions = actions.filter(function (row) {
@@ -60,6 +65,9 @@
     stats.innerHTML = "<span class=\"chip live\"><b><i class=\"live-dot\" aria-hidden=\"true\"></i>LIVE</b><span>Shannon " + esc(data.chain) + "</span></span>"
       + "<span class=\"chip\"><b>" + esc(data.block == null ? "…" : data.block) + "</b><span>Head block</span></span>"
       + "<span class=\"chip\"><b>" + esc(data.perMinute == null ? "…" : data.perMinute) + "</b><span>Transactions / min</span></span>"
+      + "<span class=\"chip\"><b>" + esc(count(totals.all)) + "</b><span>Transactions all time</span></span>"
+      + "<span class=\"chip\"><b>" + esc(count(totals.week)) + "</b><span>Transactions, 7 days</span></span>"
+      + "<span class=\"chip\"><b>" + esc(count(totals.month)) + "</b><span>Transactions, 30 days</span></span>"
       + "<span class=\"chip\"><b>" + actions.length + "</b><span>Actions shown</span></span>";
     contracts.innerHTML = (data.contracts || []).map(function (item) {
       return "<a class=\"chip\" href=\"#/address/" + esc(item.address) + "\"><b>" + esc(item.name) + "</b><span>"

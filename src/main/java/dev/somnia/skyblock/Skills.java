@@ -224,9 +224,6 @@ final class Skills implements Listener {
         }
         Profile shortProfile = plugin.profiles().get(player.getUniqueId());
         if (plugin.wallets().shortOnGas(shortProfile)) {
-            if (plugin.wallets().sponsorCapReached(shortProfile)) {
-                plugin.wallets().tellSponsorCap(shortProfile);
-            }
             return;
         }
         if (tenths % 10 == 0) {
@@ -259,9 +256,6 @@ final class Skills implements Listener {
         }
         Profile profile = plugin.profiles().get(player.getUniqueId());
         if (plugin.wallets().shortOnGas(profile)) {
-            if (plugin.wallets().sponsorCapReached(profile)) {
-                plugin.wallets().tellSponsorCap(profile);
-            }
             return;
         }
         int before;

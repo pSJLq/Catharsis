@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { ethers } from 'ethers';
 import { applyLayout } from '../site/layout.js';
+import { createTxStats } from './txstats.js';
 import { PUBLIC_URL, forwardedProto, clientIp, allow } from '../site/config.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -939,12 +940,32 @@ function perMinute() {
   return n;
 }
 
+// Game contracts (current, then older generations) whose transactions make up the totals next to the per-minute rate.
+const GAME_NOW = [chain.island, chain.hold, chain.gear, chain.word, chain.aotv, chain.realm, chain.bin, chain.skills, chain.keys]
+  .filter((address) => /^0x[0-9a-fA-F]{40}$/.test(String(address || '')));
+const GAME_OLD = Object.values(chain.legacy || {})
+  .filter((address) => /^0x[0-9a-fA-F]{40}$/.test(String(address || '')) && !GAME_NOW.some((now) => now.toLowerCase() === String(address).toLowerCase()));
+const txStats = createTxStats({
+  dir: path.join(root, 'data'),
+  apiBase: SHANNON,
+  live: GAME_NOW,
+  legacy: GAME_OLD,
+});
+
+function totalsPayload() {
+  const t = txStats.totals();
+  return t.ready
+    ? { all: t.all, week: t.week, month: t.month, since: t.since }
+    : { all: null, week: null, month: null, since: t.since };
+}
+
 function feedPayload(actions) {
   return {
     chain: CHAIN,
     network: 'Shannon',
     block: headBlock,
     perMinute: perMinute(),
+    totals: totalsPayload(),
     contracts: CONTRACTS.map((item) => ({ ...item, shannon: SHANNON + '/address/' + item.address })),
     players: playerCounts(),
     actions: (actions || feed).map(publicRow),
@@ -1274,3 +1295,4 @@ if (chain.wordMigration) {
 tailLog();
 scanLoop();
 confirmLoop();
+txStats.start();

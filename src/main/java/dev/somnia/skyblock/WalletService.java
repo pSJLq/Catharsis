@@ -76,13 +76,23 @@ final class WalletService {
     private volatile BigInteger lastFeeWei;
     /** Conservative gas units used only when no write has computed a fee yet (main-thread, no RPC). */
     private static final BigInteger DEFAULT_GAS_UNITS = BigInteger.valueOf(450_000L);
-    private static final long SPONSOR_WINDOW_MS = 24L * 60L * 60L * 1000L;
-    private static final long CAP_HINT_EVERY_MS = 60_000L;
+    /** Hot-path caches (same for every player, sponsored or not): balance 2 s, gas estimate 2 min. */
+    private static final long BALANCE_TTL_MS = 2_000L;
+    private static final long GAS_TTL_MS = 120_000L;
+    private static final long NONCE_TTL_MS = 20_000L;
+    private final Map<String, BalanceSnap> balanceFast = new ConcurrentHashMap<>();
+    private final Map<String, GasSnap> gasCache = new ConcurrentHashMap<>();
+    private record BalanceSnap(BigInteger wei, long at) {
+    }
+
+    private record GasSnap(BigInteger gas, long at) {
+    }
+
+    /** Sponsored (Booster) STT sitting in a purse. It pays gas freely and can never be withdrawn or spent as value. */
     private final File sponsorFile;
     private final Object sponsorLock = new Object();
-    /** Purse (lower-case) -> sponsored top-ups in the rolling 24h window. */
-    private final Map<String, List<SponsorTopUp>> sponsorLog = new ConcurrentHashMap<>();
-    private final Map<String, Long> capHinted = new ConcurrentHashMap<>();
+    private final Map<String, BigInteger> sponsorLocked = new ConcurrentHashMap<>();
+    private final Map<String, Object> topUpLocks = new ConcurrentHashMap<>();
 
     WalletService(SomniaSkyblockPlugin plugin) {
         this.plugin = plugin;
@@ -99,7 +109,7 @@ final class WalletService {
         this.web3 = Web3j.build(rpc);
         plugin.getLogger().info("Shannon RPC " + String.join(", ", endpoints));
         this.secretsFile = new File(plugin.getDataFolder(), "secrets.yml");
-        this.sponsorFile = new File(plugin.getDataFolder(), "sponsor-topups.json");
+        this.sponsorFile = new File(plugin.getDataFolder(), "sponsor-locked.json");
         loadSponsorLog();
         YamlConfiguration yaml = YamlConfiguration.loadConfiguration(secretsFile);
         this.deployerAddress = yaml.getString("deployer-address", "");
@@ -184,6 +194,12 @@ final class WalletService {
         if (balance.compareTo(value.add(fee)) < 0) {
             throw new IllegalStateException("Purse has " + format(balance) + " STT. This needs " + format(value) + " plus " + format(fee) + " STT for gas.");
         }
+        BigInteger locked = lockedSponsored(credentials.getAddress(), balance);
+        if (locked.signum() > 0 && balance.subtract(value).subtract(fee).compareTo(locked) < 0) {
+            BigInteger free = balance.subtract(locked).subtract(fee);
+            throw new IllegalStateException("Booster gas STT cannot be withdrawn. You can withdraw up to "
+                    + format(free.signum() > 0 ? free : BigInteger.ZERO) + " STT of your own deposits.");
+        }
         // Same per-purse nonce lane as every contract write, so a withdraw never collides with bag, skill, or island txs.
         Lane lane = lanes.computeIfAbsent(credentials.getAddress().toLowerCase(Locale.ROOT), ignored -> new Lane());
         String hash;
@@ -239,7 +255,7 @@ final class WalletService {
     }
 
     void close() {
-        saveSponsorLog();
+        saveSponsorLocked();
         web3.shutdown();
     }
 
@@ -554,6 +570,49 @@ final class WalletService {
         return sendPackedRetry(profile, wordContract(), FunctionEncoder.encode(function));
     }
 
+    /**
+     * Pipelined bag write: signs and broadcasts SkyWord.write(slots, words) and returns the hash without waiting.
+     * Nothing is retried once the node has accepted the tx; a send the node refused (nonce, underpriced, timeout)
+     * is repeated up to 3 times, which is safe because write() sets absolute values and the caller serialises sends.
+     */
+    String submitWords(Profile profile, int[] slots, BigInteger[] words) throws Exception {
+        Function function = new Function(
+                "write",
+                List.of(words8(slots), wordsBig(words)),
+                Collections.emptyList()
+        );
+        String data = FunctionEncoder.encode(function);
+        Exception last = null;
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+                return submitPacked(profile, wordContract(), data, false);
+            } catch (Exception exception) {
+                last = exception;
+                String reason = exception.getMessage() == null ? "" : exception.getMessage().toLowerCase(Locale.ROOT);
+                boolean retry = reason.contains("nonce") || reason.contains("underpriced") || reason.contains("already known") || reason.contains("timeout") || reason.contains("timed out");
+                if (!retry) {
+                    throw exception;
+                }
+                gasCache.clear();
+                Lane lane = lanes.get(credentials(profile).getAddress().toLowerCase(Locale.ROOT));
+                if (lane != null) {
+                    synchronized (lane.lock) {
+                        lane.next = null;
+                    }
+                }
+                Thread.sleep(150L * attempt);
+            }
+        }
+        throw last;
+    }
+
+    /** Waits for the receipt of a submitWords hash; throws when it reverts or does not land within 12 s. */
+    TransactionReceipt confirmWrite(String hash) throws Exception {
+        TransactionReceipt receipt = waitForReceipt(hash);
+        plugin.getLogger().info("Word gas " + receipt.getGasUsed());
+        return receipt;
+    }
+
     TransactionReceipt craftVoid(Profile profile, int from, int to) throws Exception {
         Function function = new Function(
                 "craft",
@@ -644,6 +703,7 @@ final class WalletService {
                 if (!retry) {
                     throw exception;
                 }
+                gasCache.clear();
                 Lane lane = lanes.get(credentials(profile).getAddress().toLowerCase(Locale.ROOT));
                 if (lane != null) {
                     synchronized (lane.lock) {
@@ -674,6 +734,10 @@ final class WalletService {
         BigInteger maxFee = maxFee();
         BigInteger priority = PRIORITY;
         BigInteger gas = cast ? castGas.get(fromKey) : null;
+        String gasKey = cast ? null : gasKey(fromKey, to, data);
+        if (!cast) {
+            gas = cachedGas(gasKey);
+        }
         if (gas == null || gas.signum() <= 0 || gas.compareTo(GAS_CAP) > 0) {
             EthEstimateGas estimated = web3.ethEstimateGas(Transaction.createEthCallTransaction(from, to, data)).send();
             if (estimated.hasError()) {
@@ -694,10 +758,12 @@ final class WalletService {
                 }
                 castGas.put(fromKey, padded);
                 gas = padded;
+            } else {
+                rememberGas(gasKey, gas);
             }
         }
-        BigInteger balance = readBalance(from);
         BigInteger fee = gas.multiply(maxFee);
+        BigInteger balance = readBalanceFast(from, fee);
         noteFee(fee);
         balance = sponsored(profile, from, balance, fee, fee);
         if (balance.compareTo(fee) < 0) {
@@ -734,10 +800,14 @@ final class WalletService {
                 }
                 if (cast) {
                     castGas.remove(fromKey);
+                } else {
+                    gasCache.remove(gasKey);
                 }
+                balanceFast.remove(fromKey);
                 throw new IllegalStateException(trim(reason));
             }
             lane.next = lane.next.add(BigInteger.ONE);
+            lane.syncAt = System.currentTimeMillis();
             hash = sent.getTransactionHash();
         }
         EventTally.tx(profile, to, null);
@@ -746,16 +816,18 @@ final class WalletService {
     }
 
     private TransactionReceipt waitForReceipt(String hash) throws Exception {
-        for (int attempt = 0; attempt < 300; attempt++) {
+        long deadline = System.currentTimeMillis() + 12_000L;
+        while (System.currentTimeMillis() < deadline) {
             var found = web3.ethGetTransactionReceipt(hash).send().getTransactionReceipt();
             if (found.isPresent()) {
                 TransactionReceipt receipt = found.get();
                 if (!receipt.isStatusOK()) {
+                    gasCache.clear();
                     throw new IllegalStateException("Shannon reverted the signature.");
                 }
                 return receipt;
             }
-            Thread.sleep(40L);
+            Thread.sleep(30L);
         }
         throw new IllegalStateException("Shannon has not returned a receipt yet.");
     }
@@ -816,8 +888,17 @@ final class WalletService {
     }
 
     /** Next nonce for a purse: the larger of our cached lane value and the node's pending count. */
+    /**
+     * The lane counts its own sends, so the pending count is only read when the lane is unknown (new, or reset by a
+     * nonce error / failed write) or its last sync is older than NONCE_TTL_MS. Every path of this purse uses the lane.
+     */
     private BigInteger nextNonce(Lane lane, String from) throws java.io.IOException {
+        long now = System.currentTimeMillis();
+        if (lane.next != null && now - lane.syncAt < NONCE_TTL_MS) {
+            return lane.next;
+        }
         BigInteger pending = web3.ethGetTransactionCount(from, DefaultBlockParameterName.PENDING).send().getTransactionCount();
+        lane.syncAt = now;
         return lane.next == null || lane.next.compareTo(pending) < 0 ? pending : lane.next;
     }
 
@@ -828,6 +909,51 @@ final class WalletService {
     private static final class Lane {
         final Object lock = new Object();
         BigInteger next;
+        long syncAt;
+    }
+
+    private static String gasKey(String fromKey, String to, String data) {
+        int len = data == null ? 0 : data.length();
+        String selector = data == null || data.length() < 10 ? "" : data.substring(0, 10);
+        return fromKey + "|" + (to == null ? "" : to.toLowerCase(Locale.ROOT)) + "|" + selector + "|" + len;
+    }
+
+    private BigInteger cachedGas(String key) {
+        GasSnap snap = gasCache.get(key);
+        if (snap == null || System.currentTimeMillis() - snap.at > GAS_TTL_MS) {
+            return null;
+        }
+        return snap.gas;
+    }
+
+    /**
+     * Keeps the gas limit just used for the next write of the same shape (same sender, contract, function and calldata
+     * size) for GAS_TTL_MS. Somnia's estimate is already far above what a write uses, and the limit is only a ceiling.
+     * Any revert or send error clears the cache, so a stale limit is never retried.
+     */
+    private void rememberGas(String key, BigInteger limit) {
+        if (key == null || limit == null || limit.signum() <= 0) {
+            return;
+        }
+        if (gasCache.size() > 4000) {
+            gasCache.clear();
+        }
+        gasCache.put(key, new GasSnap(limit, System.currentTimeMillis()));
+    }
+
+    /** Forget every cached gas limit (a write reverted: the next one of each shape is estimated again). */
+    void dropGasCache() {
+        gasCache.clear();
+    }
+
+    /** Purse balance from the last read (at most BALANCE_TTL_MS old) when it covers twice the fee; a fresh read otherwise. */
+    private BigInteger readBalanceFast(String address, BigInteger fee) throws IOException {
+        String key = address.toLowerCase(Locale.ROOT);
+        BalanceSnap snap = balanceFast.get(key);
+        if (snap != null && System.currentTimeMillis() - snap.at < BALANCE_TTL_MS && snap.wei.compareTo(fee.shiftLeft(1)) >= 0) {
+            return snap.wei;
+        }
+        return readBalance(address);
     }
 
     /**
@@ -862,10 +988,16 @@ final class WalletService {
     /** eth_estimateGas x1.3, never above the old fixed limit; the fixed limit if the node cannot estimate. */
     private BigInteger estimateLimit(String from, String to, String data, long fixedLimit) {
         BigInteger ceiling = BigInteger.valueOf(fixedLimit);
+        String key = gasKey(from.toLowerCase(Locale.ROOT), to, data) + "|" + fixedLimit;
+        BigInteger hit = cachedGas(key);
+        if (hit != null) {
+            return hit.min(ceiling);
+        }
         try {
             EthEstimateGas estimated = web3.ethEstimateGas(Transaction.createEthCallTransaction(from, to, data)).send();
             if (!estimated.hasError() && estimated.getAmountUsed() != null && estimated.getAmountUsed().signum() > 0) {
                 BigInteger gas = estimated.getAmountUsed().multiply(BigInteger.valueOf(13)).divide(BigInteger.TEN);
+                rememberGas(key, gas.min(ceiling));
                 return gas.min(ceiling);
             }
             if (estimated.hasError()) {
@@ -999,8 +1131,8 @@ final class WalletService {
         BigInteger limit = estimateLimit(credentials.getAddress(), to, data, gasLimit);
         BigInteger maxFee = maxFee();
         BigInteger priority = PRIORITY;
-        BigInteger balance = readBalance(credentials.getAddress());
         BigInteger fee = limit.multiply(maxFee);
+        BigInteger balance = readBalanceFast(credentials.getAddress(), fee);
         noteFee(fee);
         balance = sponsored(profile, credentials.getAddress(), balance, fee, fee);
         if (balance.compareTo(fee) < 0) {
@@ -1030,6 +1162,7 @@ final class WalletService {
                 throw new IllegalStateException(sent.getError().getMessage());
             }
             lane.next = nonce.add(BigInteger.ONE);
+            lane.syncAt = System.currentTimeMillis();
             hash = sent.getTransactionHash();
         }
         EventTally.tx(profile, to, null);
@@ -1039,8 +1172,9 @@ final class WalletService {
     }
 
     private void waitUntilOk(String hash) throws Exception {
-        for (int attempt = 0; attempt < 40; attempt++) {
-            Thread.sleep(400L);
+        long deadline = System.currentTimeMillis() + 16_000L;
+        while (System.currentTimeMillis() < deadline) {
+            Thread.sleep(60L);
             var receipt = web3.ethGetTransactionReceipt(hash).send().getTransactionReceipt();
             if (receipt.isEmpty()) {
                 continue;
@@ -1193,10 +1327,21 @@ final class WalletService {
         return readBalance(address);
     }
 
+    /** Balance read at most BALANCE_TTL_MS ago; for the high-rate paths that only need "can this purse pay gas". */
+    BigInteger balanceRecent(String address) throws IOException {
+        BalanceSnap snap = balanceFast.get(address.toLowerCase(Locale.ROOT));
+        if (snap != null && System.currentTimeMillis() - snap.at < BALANCE_TTL_MS) {
+            return snap.wei;
+        }
+        return readBalance(address);
+    }
+
     /** Shannon eth_getBalance plus the in-memory cache used by the main-thread gas gate. */
     private BigInteger readBalance(String address) throws IOException {
         BigInteger wei = web3.ethGetBalance(address, DefaultBlockParameterName.LATEST).send().getBalance();
         noteBalance(address, wei);
+        balanceFast.put(address.toLowerCase(Locale.ROOT), new BalanceSnap(wei, System.currentTimeMillis()));
+        clampLocked(address, wei);
         return wei;
     }
 
@@ -1256,17 +1401,23 @@ final class WalletService {
         return !canSponsor(profile);
     }
 
-    /** True when a Booster is active and this purse still has room under the daily sponsor cap. */
+    /** True when a Booster is active and this purse may be topped up (no daily cap; same for every Booster). */
     boolean canSponsor(Profile profile) {
-        return plugin.cookies() != null && plugin.cookies().active(profile) && !sponsorCapReached(profile);
-    }
-
-    /** True when this purse has already received the configured daily sponsored STT (rolling 24h). */
-    boolean sponsorCapReached(Profile profile) {
-        if (profile == null || profile.wallet == null || profile.wallet.isBlank()) {
+        if (plugin.cookies() == null || !plugin.cookies().active(profile)) {
             return false;
         }
-        return remainingSponsor(profile.wallet).signum() <= 0;
+        return profile.wallet == null || sponsorAllowedFor(profile.wallet);
+    }
+
+    /**
+     * A purse whose key was exported can move STT out without the plugin, so with no cap it is not topped up
+     * (cookie.sponsor-exported-keys: true turns that off). Cache only here: safe on the main thread.
+     */
+    private boolean sponsorAllowedFor(String wallet) {
+        if (plugin.getConfig().getBoolean("cookie.sponsor-exported-keys", false)) {
+            return true;
+        }
+        return !Boolean.TRUE.equals(exportedCache.get(wallet.toLowerCase(Locale.ROOT)));
     }
 
     List<Type> viewRealm(Function function) throws IOException {
@@ -1298,19 +1449,21 @@ final class WalletService {
             throw new IllegalStateException("No receipt yet for " + hash + ".");
         }
         if (!receipt.isStatusOK()) {
+            gasCache.clear();
             throw new IllegalStateException("Shannon reverted " + function.getName() + " (" + hash + ").");
         }
         return receipt;
     }
 
-    /** Polls for a receipt (250 ms steps). Returns null when none arrived; the caller checks the status. */
+    /** Polls for a receipt (60 ms steps, attempts x 250 ms in total). Returns null when none arrived; the caller checks the status. */
     TransactionReceipt waitReceipt(String hash, int attempts) throws Exception {
-        for (int attempt = 0; attempt < attempts; attempt++) {
+        long deadline = System.currentTimeMillis() + attempts * 250L;
+        while (System.currentTimeMillis() < deadline) {
             var found = web3.ethGetTransactionReceipt(hash).send().getTransactionReceipt();
             if (found.isPresent()) {
                 return found.get();
             }
-            Thread.sleep(250L);
+            Thread.sleep(60L);
         }
         return null;
     }
@@ -1329,24 +1482,36 @@ final class WalletService {
         String fromKey = from.toLowerCase(Locale.ROOT);
         BigInteger maxFee = maxFee();
         BigInteger priority = PRIORITY;
-        EthEstimateGas estimated = web3.ethEstimateGas(new Transaction(from, null, null, null, to, value, data)).send();
-        if (estimated.hasError()) {
-            throw new IllegalStateException(trim(estimated.getError().getMessage()));
+        String gasKey = value.signum() == 0 ? gasKey(fromKey, to, data) + "|t" : null;
+        BigInteger gas = gasKey == null ? null : cachedGas(gasKey);
+        if (gas == null) {
+            EthEstimateGas estimated = web3.ethEstimateGas(new Transaction(from, null, null, null, to, value, data)).send();
+            if (estimated.hasError()) {
+                throw new IllegalStateException(trim(estimated.getError().getMessage()));
+            }
+            gas = estimated.getAmountUsed();
+            if (gas == null || gas.signum() <= 0) {
+                throw new IllegalStateException("Shannon could not estimate that transaction.");
+            }
+            gas = gas.multiply(BigInteger.valueOf(13)).divide(BigInteger.TEN);
+            if (gas.compareTo(REALM_GAS_CAP) > 0) {
+                gas = REALM_GAS_CAP;
+            }
+            rememberGas(gasKey, gas);
         }
-        BigInteger gas = estimated.getAmountUsed();
-        if (gas == null || gas.signum() <= 0) {
-            throw new IllegalStateException("Shannon could not estimate that transaction.");
-        }
-        gas = gas.multiply(BigInteger.valueOf(13)).divide(BigInteger.TEN);
-        if (gas.compareTo(REALM_GAS_CAP) > 0) {
-            gas = REALM_GAS_CAP;
-        }
-        BigInteger balance = readBalance(from);
         BigInteger need = value.add(gas.multiply(maxFee));
+        BigInteger balance = value.signum() > 0 ? readBalance(from) : readBalanceFast(from, need);
         noteFee(gas.multiply(maxFee));
         balance = sponsored(profile, from, balance, need, gas.multiply(maxFee));
         if (balance.compareTo(need) < 0) {
             throw new IllegalStateException("Purse has " + format(balance) + " STT, this needs up to " + format(need) + " STT. /deposit shows your purse.");
+        }
+        if (value.signum() > 0) {
+            BigInteger locked = lockedSponsored(from, balance);
+            if (locked.signum() > 0 && balance.subtract(need).compareTo(locked) < 0) {
+                throw new IllegalStateException("Booster gas STT cannot be spent on payments. Your own deposits left: "
+                        + format(balance.subtract(locked).signum() > 0 ? balance.subtract(locked) : BigInteger.ZERO) + " STT. /deposit shows your purse.");
+            }
         }
         Lane lane = lanes.computeIfAbsent(fromKey, ignored -> new Lane());
         String hash;
@@ -1371,6 +1536,7 @@ final class WalletService {
                 throw new IllegalStateException(trim(reason));
             }
             lane.next = lane.next.add(BigInteger.ONE);
+            lane.syncAt = System.currentTimeMillis();
             hash = sent.getTransactionHash();
         }
         EventTally.tx(profile, to, null);
@@ -1588,10 +1754,10 @@ final class WalletService {
     }
 
     /**
-     * Booster Cookie holders: when the purse is short only by gas, the admin wallet sends the missing STT first.
-     * Each purse is capped at cookie.sponsor-daily-cap-stt (default 0.2) in any rolling 24h, persisted in
-     * sponsor-topups.json, so exporting the key and emptying the float cannot drain the admin wallet. The value of
-     * a write (bids, fees) is never sponsored, and neither is /withdraw. Returns the balance to use.
+     * Booster Cookie holders: when the purse is short only by gas, the admin wallet sends STT first. There is no daily
+     * cap and no throttle: every Booster is topped up the same way and signs at the same rate as any other player.
+     * The topped-up STT is recorded as locked: it pays gas but /withdraw and value payments can never spend it
+     * (see lockedSponsored). The value of a write (bids, fees) is never sponsored. Returns the balance to use.
      */
     private BigInteger sponsored(Profile profile, String from, BigInteger balance, BigInteger need, BigInteger gasPart) {
         if (balance.compareTo(need) >= 0 || plugin.cookies() == null || !plugin.cookies().active(profile)) {
@@ -1601,94 +1767,84 @@ final class WalletService {
         if (missing.compareTo(gasPart) > 0) {
             return balance;
         }
-        // Top up a small float (cookie.sponsor-topup-stt, default 0.02) so a run of bag writes needs one top-up, not one each.
-        BigInteger floatWei = sponsorTopUpWei();
-        BigInteger room = remainingSponsor(from);
-        if (room.signum() <= 0 || missing.compareTo(room) > 0) {
-            plugin.getLogger().warning("Gas sponsor cap: " + from + " used " + format(sponsorUsed(from)) + " STT in 24h (cap "
-                    + format(sponsorCapWei()) + "), skipped top-up of " + format(missing) + " STT.");
-            tellSponsorCap(profile);
+        String key = sponsorKey(from);
+        if (!plugin.getConfig().getBoolean("cookie.sponsor-exported-keys", false) && keyLeftServer(from)) {
             return balance;
         }
-        if (floatWei.compareTo(room) > 0) {
-            floatWei = room;
-        }
-        if (missing.compareTo(floatWei) < 0) {
-            missing = floatWei;
-        }
-        try {
-            Credentials admin = sponsorCredentials();
-            if (admin == null) {
+        Object lock = topUpLocks.computeIfAbsent(key, ignored -> new Object());
+        synchronized (lock) {
+            try {
+                // A write on another thread may have topped this purse up while we waited for the lock.
+                BigInteger fresh = readBalance(from);
+                if (fresh.compareTo(need) >= 0) {
+                    return fresh;
+                }
+                missing = need.subtract(fresh);
+                // A float that lasts a few hundred writes, so a busy Booster needs a top-up every few seconds, not every write.
+                BigInteger topUp = sponsorTopUpWei().max(need.shiftLeft(3)).max(missing);
+                Credentials admin = sponsorCredentials();
+                if (admin == null) {
+                    return fresh;
+                }
+                String payer = admin.getAddress();
+                BigInteger gas = transferGas(payer, from, topUp);
+                BigInteger maxFee = maxFee();
+                Lane lane = lanes.computeIfAbsent(payer.toLowerCase(Locale.ROOT), ignored -> new Lane());
+                String hash;
+                synchronized (lane.lock) {
+                    BigInteger nonce = nextNonce(lane, payer);
+                    RawTransaction transaction = RawTransaction.createEtherTransaction(chainId, nonce, gas, from, topUp, PRIORITY, maxFee);
+                    EthSendTransaction sent = web3.ethSendRawTransaction(Numeric.toHexString(TransactionEncoder.signMessage(transaction, chainId, admin))).send();
+                    if (sent.hasError()) {
+                        if (isNonceError(sent.getError().getMessage())) {
+                            lane.next = null;
+                        }
+                        throw new IllegalStateException(trim(sent.getError().getMessage()));
+                    }
+                    lane.next = nonce.add(BigInteger.ONE);
+                    lane.syncAt = System.currentTimeMillis();
+                    hash = sent.getTransactionHash();
+                }
+                TransactionReceipt receipt = waitReceipt(hash, 120);
+                if (receipt == null || !receipt.isStatusOK()) {
+                    throw new IllegalStateException("top-up " + hash + " did not land");
+                }
+                noteSponsor(from, topUp);
+                plugin.getLogger().info("Gas sponsor: " + format(topUp) + " STT to " + from + " (Booster Cookie) " + hash);
+                return readBalance(from);
+            } catch (Exception exception) {
+                plugin.getLogger().warning("Gas sponsor failed for " + from + ": " + exception.getMessage());
                 return balance;
             }
-            String payer = admin.getAddress();
-            BigInteger gas = transferGas(payer, from, missing);
-            BigInteger maxFee = maxFee();
-            Lane lane = lanes.computeIfAbsent(payer.toLowerCase(Locale.ROOT), ignored -> new Lane());
-            String hash;
-            synchronized (lane.lock) {
-                BigInteger nonce = nextNonce(lane, payer);
-                RawTransaction transaction = RawTransaction.createEtherTransaction(chainId, nonce, gas, from, missing, PRIORITY, maxFee);
-                EthSendTransaction sent = web3.ethSendRawTransaction(Numeric.toHexString(TransactionEncoder.signMessage(transaction, chainId, admin))).send();
-                if (sent.hasError()) {
-                    if (isNonceError(sent.getError().getMessage())) {
-                        lane.next = null;
-                    }
-                    throw new IllegalStateException(trim(sent.getError().getMessage()));
-                }
-                lane.next = nonce.add(BigInteger.ONE);
-                hash = sent.getTransactionHash();
+        }
+    }
+
+    /** True when SkyKeys says this purse's key was exported (one cached chain read). */
+    private boolean keyLeftServer(String wallet) {
+        String key = wallet.toLowerCase(Locale.ROOT);
+        Boolean known = exportedCache.get(key);
+        if (known != null) {
+            return known;
+        }
+        try {
+            if (keysContract().isBlank()) {
+                return false;
             }
-            TransactionReceipt receipt = waitReceipt(hash, 120);
-            if (receipt == null || !receipt.isStatusOK()) {
-                throw new IllegalStateException("top-up " + hash + " did not land");
-            }
-            noteSponsor(from, missing);
-            plugin.getLogger().info("Gas sponsor: " + format(missing) + " STT to " + from + " (Booster Cookie) " + hash
-                    + " (" + format(sponsorUsed(from)) + "/" + format(sponsorCapWei()) + " STT in 24h)");
-            return readBalance(from);
+            boolean exported = keyExportedOnchain(wallet);
+            exportedCache.put(key, exported);
+            exportedAt.put(key, System.currentTimeMillis());
+            return exported;
         } catch (Exception exception) {
-            plugin.getLogger().warning("Gas sponsor failed for " + from + ": " + exception.getMessage());
-            return balance;
+            return false;
         }
-    }
-
-    static String sponsorCapMessage() {
-        return "Daily sponsored gas limit reached. Deposit STT with /deposit, or wait 24 hours.";
-    }
-
-    void tellSponsorCap(Profile profile) {
-        if (profile == null) {
-            return;
-        }
-        String key = profile.wallet == null ? profile.uuid.toString() : profile.wallet.toLowerCase(Locale.ROOT);
-        long now = System.currentTimeMillis();
-        Long last = capHinted.get(key);
-        if (last != null && now - last < CAP_HINT_EVERY_MS) {
-            return;
-        }
-        capHinted.put(key, now);
-        plugin.getServer().getScheduler().runTask(plugin, () -> {
-            Player online = plugin.getServer().getPlayer(profile.uuid);
-            if (online != null && online.isOnline()) {
-                online.sendMessage(Component.text(sponsorCapMessage(), NamedTextColor.RED));
-            }
-        });
     }
 
     private BigInteger sponsorTopUpWei() {
         try {
-            return Convert.toWei(new BigDecimal(plugin.getConfig().getString("cookie.sponsor-topup-stt", "0.02").trim()), Convert.Unit.ETHER).toBigInteger();
+            BigInteger configured = Convert.toWei(new BigDecimal(plugin.getConfig().getString("cookie.sponsor-topup-stt", "0.1").trim()), Convert.Unit.ETHER).toBigInteger();
+            return configured.signum() > 0 ? configured : new BigInteger("100000000000000000");
         } catch (Exception exception) {
-            return new BigInteger("20000000000000000");
-        }
-    }
-
-    private BigInteger sponsorCapWei() {
-        try {
-            return Convert.toWei(new BigDecimal(plugin.getConfig().getString("cookie.sponsor-daily-cap-stt", "0.2").trim()), Convert.Unit.ETHER).toBigInteger();
-        } catch (Exception exception) {
-            return new BigInteger("200000000000000000");
+            return new BigInteger("100000000000000000");
         }
     }
 
@@ -1696,48 +1852,42 @@ final class WalletService {
         return from == null ? "" : from.trim().toLowerCase(Locale.ROOT);
     }
 
-    private List<SponsorTopUp> sponsorList(String from) {
-        return sponsorLog.computeIfAbsent(sponsorKey(from), ignored -> new ArrayList<>());
+    /** Sponsored STT still in this purse. Gas spends it first, so it never exceeds the balance. */
+    BigInteger lockedSponsored(String from, BigInteger balance) {
+        clampLocked(from, balance);
+        BigInteger locked = sponsorLocked.get(sponsorKey(from));
+        return locked == null ? BigInteger.ZERO : locked;
     }
 
-    private void pruneSponsor(List<SponsorTopUp> list, long now) {
-        long cut = now - SPONSOR_WINDOW_MS;
-        Iterator<SponsorTopUp> it = list.iterator();
-        while (it.hasNext()) {
-            if (it.next().at < cut) {
-                it.remove();
-            }
+    private void clampLocked(String from, BigInteger balance) {
+        String key = sponsorKey(from);
+        BigInteger locked = sponsorLocked.get(key);
+        if (locked == null || balance == null || locked.compareTo(balance) <= 0) {
+            return;
         }
-    }
-
-    private BigInteger sponsorUsed(String from) {
         synchronized (sponsorLock) {
-            List<SponsorTopUp> list = sponsorList(from);
-            pruneSponsor(list, System.currentTimeMillis());
-            BigInteger sum = BigInteger.ZERO;
-            for (SponsorTopUp row : list) {
-                sum = sum.add(row.wei);
+            BigInteger now = sponsorLocked.get(key);
+            if (now != null && now.compareTo(balance) > 0) {
+                if (balance.signum() <= 0) {
+                    sponsorLocked.remove(key);
+                } else {
+                    sponsorLocked.put(key, balance);
+                }
+                lockedDirty = true;
             }
-            return sum;
         }
     }
 
-    private BigInteger remainingSponsor(String from) {
-        BigInteger cap = sponsorCapWei();
-        BigInteger used = sponsorUsed(from);
-        return used.compareTo(cap) >= 0 ? BigInteger.ZERO : cap.subtract(used);
-    }
+    private volatile boolean lockedDirty;
 
     private void noteSponsor(String from, BigInteger wei) {
         if (from == null || wei == null || wei.signum() <= 0) {
             return;
         }
         synchronized (sponsorLock) {
-            List<SponsorTopUp> list = sponsorList(from);
-            pruneSponsor(list, System.currentTimeMillis());
-            list.add(new SponsorTopUp(System.currentTimeMillis(), wei));
+            sponsorLocked.merge(sponsorKey(from), wei, BigInteger::add);
         }
-        saveSponsorLog();
+        saveSponsorLocked();
     }
 
     private void loadSponsorLog() {
@@ -1746,62 +1896,35 @@ final class WalletService {
         }
         try {
             JsonObject root = JsonParser.parseString(Files.readString(sponsorFile.toPath(), StandardCharsets.UTF_8)).getAsJsonObject();
-            long now = System.currentTimeMillis();
             synchronized (sponsorLock) {
-                sponsorLog.clear();
+                sponsorLocked.clear();
                 for (var e : root.entrySet()) {
-                    if (!e.getValue().isJsonArray()) {
-                        continue;
-                    }
-                    List<SponsorTopUp> list = new ArrayList<>();
-                    for (var row : e.getValue().getAsJsonArray()) {
-                        if (!row.isJsonArray() || row.getAsJsonArray().size() < 2) {
-                            continue;
+                    try {
+                        BigInteger wei = new BigInteger(e.getValue().getAsString());
+                        if (wei.signum() > 0) {
+                            sponsorLocked.put(e.getKey().toLowerCase(Locale.ROOT), wei);
                         }
-                        JsonArray pair = row.getAsJsonArray();
-                        long at = pair.get(0).getAsLong();
-                        BigInteger wei;
-                        try {
-                            wei = new BigInteger(pair.get(1).getAsString());
-                        } catch (RuntimeException ignored) {
-                            continue;
-                        }
-                        if (at > now - SPONSOR_WINDOW_MS && wei.signum() > 0) {
-                            list.add(new SponsorTopUp(at, wei));
-                        }
-                    }
-                    if (!list.isEmpty()) {
-                        sponsorLog.put(e.getKey().toLowerCase(Locale.ROOT), list);
+                    } catch (RuntimeException ignored) {
+                        // Skip a malformed row.
                     }
                 }
             }
-            plugin.getLogger().info("Gas sponsor log: " + sponsorLog.size() + " purse(s) with top-ups in the last 24h.");
+            plugin.getLogger().info("Gas sponsor: " + sponsorLocked.size() + " purse(s) hold sponsored STT that cannot be withdrawn.");
         } catch (Exception exception) {
-            plugin.getLogger().warning("Could not read sponsor-topups.json (" + exception.getMessage() + "); starting an empty 24h window.");
+            plugin.getLogger().warning("Could not read sponsor-locked.json (" + exception.getMessage() + "); sponsored STT already in purses is treated as withdrawable.");
         }
     }
 
-    private void saveSponsorLog() {
+    private void saveSponsorLocked() {
         if (sponsorFile == null) {
             return;
         }
         JsonObject root = new JsonObject();
         synchronized (sponsorLock) {
-            long now = System.currentTimeMillis();
-            for (var e : sponsorLog.entrySet()) {
-                pruneSponsor(e.getValue(), now);
-                if (e.getValue().isEmpty()) {
-                    continue;
-                }
-                JsonArray arr = new JsonArray();
-                for (SponsorTopUp row : e.getValue()) {
-                    JsonArray pair = new JsonArray();
-                    pair.add(row.at);
-                    pair.add(row.wei.toString());
-                    arr.add(pair);
-                }
-                root.add(e.getKey(), arr);
+            for (var e : sponsorLocked.entrySet()) {
+                root.addProperty(e.getKey(), e.getValue().toString());
             }
+            lockedDirty = false;
         }
         try {
             File tmp = new File(sponsorFile.getPath() + ".tmp");
@@ -1811,12 +1934,9 @@ final class WalletService {
             try {
                 Files.writeString(sponsorFile.toPath(), root.toString(), StandardCharsets.UTF_8);
             } catch (Exception ignored) {
-                plugin.getLogger().warning("Could not save sponsor-topups.json: " + exception.getMessage());
+                plugin.getLogger().warning("Could not save sponsor-locked.json: " + exception.getMessage());
             }
         }
-    }
-
-    private record SponsorTopUp(long at, BigInteger wei) {
     }
 
     /** Player text for a purse that cannot cover a mainnet payment plus a plain transfer's network fee. */

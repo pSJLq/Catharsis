@@ -104,10 +104,7 @@ final class ItemSync implements Listener {
     }
 
     private void tellGas(Player player) {
-        String text = plugin.wallets().sponsorCapReached(plugin.profiles().get(player.getUniqueId()))
-                ? WalletService.sponsorCapMessage()
-                : "Not enough STT for gas, use /deposit.";
-        player.sendActionBar(Component.text(text, NamedTextColor.RED));
+        player.sendActionBar(Component.text("Not enough STT for gas, use /deposit.", NamedTextColor.RED));
     }
 
     @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)

@@ -93,6 +93,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The chain is the inventory. Breaks, places, and the sword move immediately.
@@ -1985,7 +1986,7 @@ final class WordChain implements Listener {
             if (online != null) {
                 flush(online);
             }
-        }, 2L).getTaskId();
+        }, pipelineOn(player) ? 1L : 2L).getTaskId();
     }
 
     private void flush(Player player) {
@@ -1993,7 +1994,7 @@ final class WordChain implements Listener {
         if (seat == null || !seat.loaded || plugin.hold().offchain(player)) {
             return;
         }
-        if (seat.bagBusy) {
+        if (seat.bagBusy && !canPipe(player, seat)) {
             seat.again = true;
             return;
         }
@@ -2029,7 +2030,7 @@ final class WordChain implements Listener {
                 }
                 continue;
             }
-            if (dirty(seat.words, trial).size() > 8) {
+            if (dirty(committed(seat), trial).size() > 8) {
                 break;
             }
             target = trial;
@@ -2048,7 +2049,7 @@ final class WordChain implements Listener {
                 tell(player, "That block is not in the signed inventory.", NamedTextColor.RED);
                 continue;
             }
-            if (dirty(seat.words, trial).size() > 8) {
+            if (dirty(committed(seat), trial).size() > 8) {
                 break;
             }
             target = trial;
@@ -2067,7 +2068,7 @@ final class WordChain implements Listener {
                 tell(player, "That item is not signed into that slot yet.", NamedTextColor.RED);
                 continue;
             }
-            if (dirty(seat.words, trial).size() > 8) {
+            if (dirty(committed(seat), trial).size() > 8) {
                 break;
             }
             target = trial;
@@ -2080,7 +2081,7 @@ final class WordChain implements Listener {
             sendClick(player, seat);
             return;
         }
-        if (dirty(seat.words, target).isEmpty()) {
+        if (dirty(committed(seat), target).isEmpty()) {
             for (PendingBreak pending : breaks) {
                 seat.breaks.remove(pending);
                 seat.held.remove(pending.key);
@@ -2101,6 +2102,12 @@ final class WordChain implements Listener {
             }
             seat.drops.removeAll(drops);
             show(player, seat);
+            return;
+        }
+        if (seat.flights > 0 && !pipeable(player, seat, target)) {
+            // Writes are in flight and this one cannot ride the pipeline (several batches, a blade, a collection word):
+            // leave it pending; the last flight to land schedules it.
+            seat.again = true;
             return;
         }
         seat.breaks.removeAll(breaks);
@@ -2204,8 +2211,12 @@ final class WordChain implements Listener {
             List<PendingDrop> drops,
             boolean trusted
     ) {
-        List<Batch> batches = batches(seat.words, target);
+        List<Batch> batches = batches(committed(seat), target);
         if (batches.isEmpty()) {
+            return;
+        }
+        if (!trusted && pipeable(player, seat, target)) {
+            sendPipelined(player, seat, target, batches.get(0), breaks, places, drops);
             return;
         }
         seat.bagBusy = true;
@@ -2228,6 +2239,214 @@ final class WordChain implements Listener {
             plugin.getServer().getScheduler().runTask(plugin, () ->
                     finishLayout(id, next, batches, done, error, breaks, places, drops, trusted));
         });
+    }
+
+    // ===== Pipelined world writes =====
+    // Several SkyWord.write txs can be in flight for one player (PIPE_MAX). Each flight is one batch (at most 8 slots,
+    // plain stacks only) built on the bag the previous flight left (seat.pipeWords). write() sets absolute values and
+    // the purse's nonces keep the flights in order. Sends are serial per player, receipts are checked in order, and
+    // flights are settled in order. The first failure stops new sends, waits for everything in flight to resolve and
+    // then settles all flights in order: the landed ones apply their slots, the failed ones roll back exactly like a
+    // single failed write (blocks restored, bag repainted from the signed state).
+
+    private static final int PIPE_MAX = 6;
+    private static final int FLIGHT_QUEUED = 0;
+    private static final int FLIGHT_SENT = 1;
+    private static final int FLIGHT_OK = 2;
+    private static final int FLIGHT_FAILED = 3;
+
+    /** chain.bag-pipeline: "off", "dev" (dev-accounts only, the default) or "all". */
+    private boolean pipelineOn(Player player) {
+        String mode = plugin.getConfig().getString("chain.bag-pipeline", "dev");
+        if (mode == null) {
+            return false;
+        }
+        mode = mode.trim().toLowerCase(java.util.Locale.ROOT);
+        if (mode.equals("all")) {
+            return true;
+        }
+        return mode.equals("dev") && plugin.auth() != null && plugin.auth().isDev(player);
+    }
+
+    private static boolean plain(BigInteger word) {
+        return word == null || word.shiftRight(64).signum() == 0;
+    }
+
+    private boolean pipeable(Player player, Seat seat, BigInteger[] target) {
+        if (!pipelineOn(player) || seat.clearing || seat.pipeFail || seat.flights >= PIPE_MAX
+                || seat.trustLocal || seat.trusted != null || !seat.hooks.isEmpty() || seat.flying != null || !seat.snaps.isEmpty()) {
+            return false;
+        }
+        BigInteger[] from = committed(seat);
+        List<Integer> slots = dirty(from, target);
+        if (slots.isEmpty() || slots.size() > 8) {
+            return false;
+        }
+        for (int slot : slots) {
+            if (!plain(from[slot]) || !plain(target[slot]) || (slot == STAR && target[slot].signum() != 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** True when a flush may send another world write while earlier ones are still in flight. */
+    private boolean canPipe(Player player, Seat seat) {
+        return seat.flights > 0 && seat.flights < PIPE_MAX && !seat.pipeFail && pipelineOn(player)
+                && !seat.trustLocal && seat.trusted == null && !seat.clearing
+                && (!seat.breaks.isEmpty() || !seat.places.isEmpty() || !seat.drops.isEmpty());
+    }
+
+    private void sendPipelined(
+            Player player,
+            Seat seat,
+            BigInteger[] target,
+            Batch batch,
+            List<PendingBreak> breaks,
+            List<PendingPlace> places,
+            List<PendingDrop> drops
+    ) {
+        UUID id = player.getUniqueId();
+        Profile profile = plugin.profiles().get(id);
+        Flight flight = new Flight(batch, breaks, places, drops);
+        seat.pipe.addLast(flight);
+        seat.flights = seat.pipe.size();
+        seat.pipeWords = copy(target);
+        seat.bagBusy = true;
+        seat.sendQueue.add(flight);
+        pumpSends(id, profile, seat);
+    }
+
+    private void pumpSends(UUID id, Profile profile, Seat seat) {
+        if (!seat.sending.compareAndSet(false, true)) {
+            return;
+        }
+        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+            try {
+                Flight flight;
+                while ((flight = seat.sendQueue.poll()) != null) {
+                    if (seat.pipeFail) {
+                        flight.error = new IllegalStateException("An earlier write in this run failed; this one was not sent.");
+                        flight.state = FLIGHT_FAILED;
+                        continue;
+                    }
+                    try {
+                        flight.hash = plugin.wallets().submitWords(profile, flight.batch.slots, flight.batch.words);
+                        flight.state = FLIGHT_SENT;
+                        seat.confirmQueue.add(flight);
+                        pumpConfirms(id, seat);
+                    } catch (Exception exception) {
+                        flight.error = exception;
+                        flight.state = FLIGHT_FAILED;
+                        seat.pipeFail = true;
+                    }
+                }
+            } finally {
+                seat.sending.set(false);
+                if (!seat.sendQueue.isEmpty()) {
+                    pumpSends(id, profile, seat);
+                }
+                plugin.getServer().getScheduler().runTask(plugin, () -> settle(id));
+            }
+        });
+    }
+
+    private void pumpConfirms(UUID id, Seat seat) {
+        if (!seat.confirming.compareAndSet(false, true)) {
+            return;
+        }
+        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+            try {
+                Flight flight;
+                while ((flight = seat.confirmQueue.poll()) != null) {
+                    try {
+                        plugin.wallets().confirmWrite(flight.hash);
+                        flight.state = FLIGHT_OK;
+                    } catch (Exception exception) {
+                        flight.error = exception;
+                        flight.state = FLIGHT_FAILED;
+                        seat.pipeFail = true;
+                    }
+                    plugin.getServer().getScheduler().runTask(plugin, () -> settle(id));
+                }
+            } finally {
+                seat.confirming.set(false);
+                if (!seat.confirmQueue.isEmpty()) {
+                    pumpConfirms(id, seat);
+                }
+            }
+        });
+    }
+
+    /** Main thread. Settles resolved flights in order; after a failure waits until every flight has resolved. */
+    private void settle(UUID id) {
+        Seat seat = seats.get(id);
+        if (seat == null || seat.pipe.isEmpty()) {
+            return;
+        }
+        if (!seat.pipeFail) {
+            while (!seat.pipe.isEmpty() && seat.pipe.peekFirst().state == FLIGHT_OK) {
+                settleFlight(id, seat, seat.pipe.pollFirst());
+                if (seat.pipeFail) {
+                    break;
+                }
+            }
+            if (seat.pipe.isEmpty()) {
+                seat.pipeFail = false;
+                return;
+            }
+            if (!seat.pipeFail) {
+                return;
+            }
+        }
+        for (Flight flight : seat.pipe) {
+            if (flight.state == FLIGHT_QUEUED || flight.state == FLIGHT_SENT) {
+                return;
+            }
+        }
+        int failed = 0;
+        for (Flight flight : seat.pipe) {
+            if (flight.state == FLIGHT_FAILED) {
+                failed++;
+            }
+        }
+        Exception first = null;
+        for (Flight flight : seat.pipe) {
+            if (flight.state == FLIGHT_FAILED && flight.error != null) {
+                first = flight.error;
+                break;
+            }
+        }
+        plugin.getLogger().warning("Bag pipeline for " + id + ": " + failed + " of " + seat.pipe.size() + " write(s) failed ("
+                + blame(first) + "); settling in order.");
+        List<Flight> run = new ArrayList<>(seat.pipe);
+        seat.pipe.clear();
+        for (Flight flight : run) {
+            settleFlight(id, seat, flight);
+        }
+        seat.pipeFail = false;
+    }
+
+    private void settleFlight(UUID id, Seat seat, Flight flight) {
+        BigInteger[] target = copy(seat.words);
+        for (int i = 0; i < flight.batch.slots.length; i++) {
+            target[flight.batch.slots[i]] = flight.batch.words[i];
+        }
+        boolean landed = flight.state == FLIGHT_OK;
+        seat.flights = seat.pipe.size();
+        if (seat.flights == 0) {
+            seat.pipeWords = null;
+        }
+        // World snapshots belong to a trusted write that may be pending behind the pipeline, never to a pipelined flight.
+        List<WorldSnap> keep = new ArrayList<>(seat.snaps);
+        seat.snaps.clear();
+        try {
+            finishLayout(id, target, List.of(flight.batch), landed ? 1 : 0, landed ? null : flight.error,
+                    flight.breaks, flight.places, flight.drops, false);
+        } finally {
+            seat.snaps.addAll(keep);
+            seat.bagBusy = seat.flights > 0;
+        }
     }
 
     private void finishLayout(
@@ -3063,7 +3282,12 @@ final class WordChain implements Listener {
     }
 
     private BigInteger[] base(Seat seat) {
-        return reserve(seat.words, this::maxStack);
+        return reserve(committed(seat), this::maxStack);
+    }
+
+    /** The bag as it will be once every pipelined write in flight has landed; the signed bag when nothing is in flight. */
+    private static BigInteger[] committed(Seat seat) {
+        return seat.pipeWords != null ? seat.pipeWords : seat.words;
     }
 
     private BigInteger[] liveWords(Player player) {
@@ -3635,21 +3859,10 @@ final class WordChain implements Listener {
     }
 
     private void tellGas(Player player) {
-        Profile profile = plugin.profiles().get(player.getUniqueId());
-        if (plugin.wallets().sponsorCapReached(profile)) {
-            tell(player, WalletService.sponsorCapMessage(), NamedTextColor.RED);
-        } else {
-            tell(player, "Not enough STT for gas, use /deposit.", NamedTextColor.RED);
-        }
+        tell(player, "Not enough STT for gas, use /deposit.", NamedTextColor.RED);
     }
 
     private String gasFailMessage(UUID id, boolean bagOnly) {
-        Profile profile = plugin.profiles().get(id);
-        if (plugin.wallets().sponsorCapReached(profile)) {
-            return bagOnly
-                    ? WalletService.sponsorCapMessage() + " Your items are safe; the bag layout will be signed on the next change."
-                    : WalletService.sponsorCapMessage() + " The block was put back.";
-        }
         return bagOnly
                 ? "Not enough STT for gas, use /deposit. Your items are safe; the bag layout will be signed on the next change."
                 : "Not enough STT for gas, use /deposit. The block was put back.";
@@ -4586,6 +4799,15 @@ final class WordChain implements Listener {
         final List<PendingBreak> breaks = new ArrayList<>();
         final List<PendingPlace> places = new ArrayList<>();
         final List<PendingDrop> drops = new ArrayList<>();
+        /** Pipelined world writes (main thread): flights in order, the bag they will leave, and the failure latch. */
+        final java.util.ArrayDeque<Flight> pipe = new java.util.ArrayDeque<>();
+        int flights;
+        BigInteger[] pipeWords;
+        volatile boolean pipeFail;
+        final ConcurrentLinkedQueue<Flight> sendQueue = new ConcurrentLinkedQueue<>();
+        final ConcurrentLinkedQueue<Flight> confirmQueue = new ConcurrentLinkedQueue<>();
+        final AtomicBoolean sending = new AtomicBoolean();
+        final AtomicBoolean confirming = new AtomicBoolean();
         final List<Hop> hops = new ArrayList<>();
         final ConcurrentLinkedQueue<Hop> castQueue = new ConcurrentLinkedQueue<>();
 
@@ -4659,6 +4881,23 @@ final class WordChain implements Listener {
             this.from = from;
             this.to = to;
             this.slot = slot;
+        }
+    }
+
+    private static final class Flight {
+        final Batch batch;
+        final List<PendingBreak> breaks;
+        final List<PendingPlace> places;
+        final List<PendingDrop> drops;
+        volatile int state;
+        volatile Exception error;
+        volatile String hash;
+
+        Flight(Batch batch, List<PendingBreak> breaks, List<PendingPlace> places, List<PendingDrop> drops) {
+            this.batch = batch;
+            this.breaks = breaks;
+            this.places = places;
+            this.drops = drops;
         }
     }
 

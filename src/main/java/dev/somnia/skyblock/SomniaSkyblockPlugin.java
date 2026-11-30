@@ -220,10 +220,9 @@ public final class SomniaSkyblockPlugin extends JavaPlugin {
         tally.start();
         getLogger().info("SkyRealm " + (realm.enabled() ? realm.address() : "off") + ": bazaar, auctions, arena VRF, relic pool.");
         long period = Math.max(1, getConfig().getInt("batch-seconds", 4)) * 20L;
-        getServer().getScheduler().runTaskTimer(this, () -> {
-            flushBatches();
-            skillChain.flush();
-        }, period, period);
+        getServer().getScheduler().runTaskTimer(this, this::flushBatches, period, period);
+        // Skill batches are paced per player by SkillChain (one in flight, short gap), so the check runs twice a second.
+        getServer().getScheduler().runTaskTimer(this, skillChain::flush, 20L, 10L);
         if (words != null) {
             words.start();
             getLogger().info("Somnia SkyBlock is on. The world moves first and rolls back if the receipt fails. Each player pays gas from their own purse.");

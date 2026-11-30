@@ -26,6 +26,7 @@ chain:
   old-skills-contract: "0x891361C58ab3b81c2F6469a9F61011ca6fa4E72d"
   skills-version: 4
   gas-limit: 8000000
+  bag-pipeline: dev        # several bag writes in flight per player: off | dev (dev-accounts only) | all
   max-fee-gwei: 20         # cap; the fee itself follows eth_gasPrice (+ a safety margin)
 
 # Booster Cookie: bought with SOMI on Somnia mainnet from the player's own purse, 4 days of buff per cookie.
@@ -36,8 +37,8 @@ cookie:
   receiver: "0x85b7D75cf35efC7E636FbDf3E82C92c6ceB5AC9D"   # where the SOMI goes (donation address)
   days: 4
   gate-commands: true        # without the buff, /ah /bz /bank (and their menu buttons) are closed; the hub NPCs always work
-  sponsor-topup-stt: 0.02    # buff holders: the admin wallet tops the purse up by at least this when gas is short
-  sponsor-daily-cap-stt: 0.2 # max sponsored top-ups per purse per rolling 24h (persisted; stops drain if the key is emptied)
+  sponsor-topup-stt: 0.1     # buff holders: the admin wallet tops the purse up by at least this when gas is short (no daily cap; sponsored STT can never be withdrawn)
+  sponsor-exported-keys: false # false: purses whose key was exported are not topped up (they could move STT out without the plugin)
 
 # Login with a limbo (Auth). Purse keys are sealed with the player's password (Argon2id + AES-256-GCM).
 auth:
