@@ -1980,13 +1980,17 @@ final class WordChain implements Listener {
         if (seat == null || seat.task >= 0) {
             return;
         }
+        // Never 0: a 0-tick task that schedules another 0-tick task is processed in the same heartbeat,
+        // floods CraftScheduler, and can re-enter flush/sendClick/schedule on the same Server thread stack
+        // until the Paper watchdog kills the process. One delayed task is enough; sendWorld already pipes
+        // several writes in a single flush.
         seat.task = plugin.getServer().getScheduler().runTaskLater(plugin, () -> {
             seat.task = -1;
             Player online = plugin.getServer().getPlayer(player.getUniqueId());
             if (online != null) {
                 flush(online);
             }
-        }, pipelineOn(player) ? 0L : 2L).getTaskId();
+        }, 1L).getTaskId();
     }
 
     private void flush(Player player) {
@@ -1994,20 +1998,30 @@ final class WordChain implements Listener {
         if (seat == null || !seat.loaded || plugin.hold().offchain(player)) {
             return;
         }
-        if (seat.bagBusy && !canPipe(player, seat)) {
+        if (seat.flushing) {
+            // Already on this seat in the current stack. Do not recurse; a later scheduled pass will run.
             seat.again = true;
             return;
         }
-        if (seat.trustLocal || seat.trusted != null) {
-            sendTrusted(player, seat);
-            return;
+        seat.flushing = true;
+        try {
+            if (seat.bagBusy && !canPipe(player, seat)) {
+                seat.again = true;
+                return;
+            }
+            if (seat.trustLocal || seat.trusted != null) {
+                sendTrusted(player, seat);
+                return;
+            }
+            if (!seat.breaks.isEmpty() || !seat.places.isEmpty() || !seat.drops.isEmpty()) {
+                show(player, seat);
+                sendWorld(player, seat);
+                return;
+            }
+            sendClick(player, seat);
+        } finally {
+            seat.flushing = false;
         }
-        if (!seat.breaks.isEmpty() || !seat.places.isEmpty() || !seat.drops.isEmpty()) {
-            show(player, seat);
-            sendWorld(player, seat);
-            return;
-        }
-        sendClick(player, seat);
     }
 
     private void sendWorld(Player player, Seat seat) {
@@ -2170,7 +2184,8 @@ final class WordChain implements Listener {
                 seat.cursorNoted = true;
                 tell(player, "Put the cursor item into a slot.", NamedTextColor.YELLOW);
             }
-            schedule(player);
+            // Do not reschedule from here: a 0/1-tick poll while the cursor stays filled livelocks the Server thread.
+            // The next inventory event calls noteLocal/schedule when the cursor is put down.
             return;
         }
         seat.cursorNoted = false;
@@ -4790,6 +4805,8 @@ final class WordChain implements Listener {
         BigInteger combat = ZERO;
         boolean loaded;
         boolean bagBusy;
+        /** True while flush() is running for this seat; prevents a synchronous re-entry on the Server thread. */
+        boolean flushing;
         boolean clearing;
         boolean castDrain;
         boolean again;

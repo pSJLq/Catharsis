@@ -5,7 +5,9 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
+import org.bukkit.Bukkit;
 import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.entity.Player;
 import org.web3j.abi.FunctionEncoder;
 import org.web3j.abi.FunctionReturnDecoder;
@@ -100,6 +102,8 @@ final class WalletService {
     private final Map<String, String> rawByHash = new ConcurrentHashMap<>();
     private final Map<String, ReceiptWatch> receiptWatches = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicBoolean receiptPump = new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile BukkitTask receiptPumpTask;
+    private volatile boolean closing;
 
     WalletService(SomniaSkyblockPlugin plugin) {
         this.plugin = plugin;
@@ -262,6 +266,14 @@ final class WalletService {
     }
 
     void close() {
+        closing = true;
+        BukkitTask pump = receiptPumpTask;
+        receiptPumpTask = null;
+        if (pump != null) {
+            pump.cancel();
+        }
+        receiptWatches.clear();
+        rawByHash.clear();
         saveSponsorLocked();
         web3.shutdown();
     }
@@ -848,6 +860,9 @@ final class WalletService {
      * A missing receipt or a temporarily empty mempool view is never treated as a failed write.
      */
     TransactionReceipt waitForReceipt(String hash) throws Exception {
+        if (Bukkit.isPrimaryThread()) {
+            throw new IllegalStateException("waitForReceipt must not run on the server thread.");
+        }
         try {
             return watchReceipt(hash).future.get();
         } catch (ExecutionException exception) {
@@ -933,11 +948,11 @@ final class WalletService {
         if (!receiptPump.compareAndSet(false, true)) {
             return;
         }
-        plugin.getServer().getScheduler().runTaskTimerAsynchronously(plugin, this::pumpReceipts, 4L, 4L);
+        receiptPumpTask = plugin.getServer().getScheduler().runTaskTimerAsynchronously(plugin, this::pumpReceipts, 4L, 4L);
     }
 
     private void pumpReceipts() {
-        if (receiptWatches.isEmpty()) {
+        if (closing || receiptWatches.isEmpty()) {
             return;
         }
         long now = System.currentTimeMillis();
