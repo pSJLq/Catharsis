@@ -1261,10 +1261,23 @@ final class WalletService {
         }
         BigInteger used = lastGasUsed.get(key);
         if (used != null && used.signum() > 0) {
-            BigInteger limit = used.multiply(BigInteger.TWO);
-            return limit.compareTo(GAS_CAP) > 0 ? GAS_CAP : limit;
+            return limitFromUsed(used);
         }
         return null;
+    }
+
+    /**
+     * A successful SkyWord.write uses ~92k net, but guarded() first STATICCALLs SkyKeys.exported().
+     * A cap of 2x last used left that call short of gas, the write reverted, and the player saw a rollback.
+     * Keep a wide ceiling, still far below Shannon's ~1.14M estimate.
+     */
+    private BigInteger limitFromUsed(BigInteger used) {
+        BigInteger limited = used.multiply(BigInteger.valueOf(8));
+        BigInteger floor = BigInteger.valueOf(500_000L);
+        if (limited.compareTo(floor) < 0) {
+            limited = floor;
+        }
+        return limited.compareTo(GAS_CAP) > 0 ? GAS_CAP : limited;
     }
 
     /**
@@ -1289,7 +1302,7 @@ final class WalletService {
 
     /**
      * Shannon's eth_estimateGas for SkyWord.write has been ~1.14M when the write uses ~92k.
-     * Prefer 2x the last confirmed gasUsed for that shape (or that purse+contract) when the estimate is far above it.
+     * Prefer a learned cap (8x last used, at least 500k) when the estimate is far above it.
      */
     private BigInteger boundGas(String from, String to, BigInteger estimated, String gasKey) {
         if (estimated == null || estimated.signum() <= 0) {
@@ -1302,13 +1315,9 @@ final class WalletService {
         if (used == null || used.signum() <= 0) {
             return estimated;
         }
-        BigInteger ceiling = used.multiply(BigInteger.valueOf(4));
-        if (estimated.compareTo(ceiling) <= 0) {
+        BigInteger limited = limitFromUsed(used);
+        if (estimated.compareTo(limited) <= 0) {
             return estimated;
-        }
-        BigInteger limited = used.multiply(BigInteger.TWO);
-        if (limited.compareTo(GAS_CAP) > 0) {
-            limited = GAS_CAP;
         }
         plugin.getLogger().warning("Shannon gas estimate " + estimated + " is far above last used " + used
                 + "; signing with limit " + limited + ".");
@@ -1321,11 +1330,7 @@ final class WalletService {
         }
         if (open.gasKey != null) {
             lastGasUsed.put(open.gasKey, used);
-            BigInteger limit = used.multiply(BigInteger.TWO);
-            if (limit.compareTo(GAS_CAP) > 0) {
-                limit = GAS_CAP;
-            }
-            gasCache.put(open.gasKey, new GasSnap(limit, System.currentTimeMillis(), used));
+            gasCache.put(open.gasKey, new GasSnap(limitFromUsed(used), System.currentTimeMillis(), used));
         }
         if (open.from != null && open.to != null) {
             lastGasUsedByContract.put(open.from + "|" + open.to.toLowerCase(Locale.ROOT), used);
@@ -1404,7 +1409,7 @@ final class WalletService {
         String prefix = from.toLowerCase(Locale.ROOT) + "|" + (wordContract() == null ? "" : wordContract().toLowerCase(Locale.ROOT)) + "|";
         BigInteger used = lastGasUsedByContract.get(from.toLowerCase(Locale.ROOT) + "|" + (wordContract() == null ? "" : wordContract().toLowerCase(Locale.ROOT)));
         if (used != null && used.signum() > 0) {
-            return used.multiply(BigInteger.TWO).multiply(maxFee);
+            return limitFromUsed(used).multiply(maxFee);
         }
         BigInteger cached = null;
         for (Map.Entry<String, GasSnap> e : gasCache.entrySet()) {

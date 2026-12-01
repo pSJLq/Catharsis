@@ -2673,14 +2673,20 @@ final class WordChain implements Listener {
             }
             if (player != null && !plugin.hold().offchain(player)) {
                 show(player, seat);
-                String message = wiping
-                        ? "The purse could not clear the old bag. Rejoin when it can pay the gas."
-                        : noGas(error)
-                        ? gasFailMessage(id, breaks.isEmpty() && places.isEmpty())
-                        : "Could not sign that inventory change: " + blame(error) + " Your bag is back to the last signed state.";
-                if (!message.equals(seat.bagFailTold)) {
-                    seat.bagFailTold = message;
-                    tell(player, message, NamedTextColor.RED);
+                // Do not chat for later unsent flights in the same run: that alternated with the root
+                // error and spammed "An earlier write in this run failed".
+                boolean laterUnsent = error != null && error.getMessage() != null
+                        && error.getMessage().contains("An earlier write in this run failed");
+                if (!laterUnsent) {
+                    String message = wiping
+                            ? "The purse could not clear the old bag. Rejoin when it can pay the gas."
+                            : noGas(error)
+                            ? gasFailMessage(id, breaks.isEmpty() && places.isEmpty())
+                            : "Could not sign that inventory change: " + blame(error) + " Your bag is back to the last signed state.";
+                    if (!message.equals(seat.bagFailTold)) {
+                        seat.bagFailTold = message;
+                        tell(player, message, NamedTextColor.RED);
+                    }
                 }
             }
             if (seat.again || seat.trustLocal || seat.trusted != null || !seat.breaks.isEmpty()) {
