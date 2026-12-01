@@ -2360,14 +2360,19 @@ final class WordChain implements Listener {
         Flight flight;
         while ((flight = seat.confirmQueue.poll()) != null) {
             Flight one = flight;
-            plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
-                try {
-                    plugin.wallets().confirmWrite(one.hash);
-                    one.state = FLIGHT_OK;
-                } catch (Exception exception) {
-                    one.error = exception;
+            plugin.wallets().confirmWriteAsync(one.hash, (receipt, error) -> {
+                if (error != null && isPendingReceipt(error)) {
+                    // Should not happen: the receipt pump never fails a still-open write.
+                    plugin.getLogger().warning("Receipt for " + one.hash + " is still open (" + blame(error)
+                            + "); keeping the live bag and continuing to wait.");
+                    return;
+                }
+                if (error != null) {
+                    one.error = error;
                     one.state = FLIGHT_FAILED;
                     seat.pipeFail = true;
+                } else {
+                    one.state = FLIGHT_OK;
                 }
                 plugin.getServer().getScheduler().runTask(plugin, () -> settle(id));
             });
@@ -2555,13 +2560,23 @@ final class WordChain implements Listener {
             }
             boolean wiping = seat.clearing;
             seat.clearing = false;
+            if (isPendingReceipt(error)) {
+                plugin.getLogger().warning("Bag write for " + id + " still has no receipt (" + blame(error)
+                        + "); keeping the live bag and not rolling back.");
+                seat.bagBusy = seat.flights > 0;
+                return;
+            }
             if (player != null && !plugin.hold().offchain(player)) {
                 show(player, seat);
-                tell(player, wiping
+                String message = wiping
                         ? "The purse could not clear the old bag. Rejoin when it can pay the gas."
                         : noGas(error)
                         ? gasFailMessage(id, breaks.isEmpty() && places.isEmpty())
-                        : "Could not sign that inventory change: " + blame(error) + " Your bag is back to the last signed state.", NamedTextColor.RED);
+                        : "Could not sign that inventory change: " + blame(error) + " Your bag is back to the last signed state.";
+                if (!message.equals(seat.bagFailTold)) {
+                    seat.bagFailTold = message;
+                    tell(player, message, NamedTextColor.RED);
+                }
             }
             if (seat.again || seat.trustLocal || seat.trusted != null || !seat.breaks.isEmpty()) {
                 if (player != null) {
@@ -2571,6 +2586,7 @@ final class WordChain implements Listener {
             return;
         }
         System.arraycopy(target, 0, seat.words, 0, BAG);
+        seat.bagFailTold = null;
         dropSnaps(seat);
         if (player != null && !plugin.hold().offchain(player) && !seat.trustLocal) {
             show(player, seat);
@@ -4741,6 +4757,14 @@ final class WordChain implements Listener {
         return m.contains("purse has") || m.contains("insufficient funds") || m.contains("insufficient balance");
     }
 
+    private static boolean isPendingReceipt(Exception exception) {
+        if (exception == null || exception.getMessage() == null) {
+            return false;
+        }
+        String reason = exception.getMessage();
+        return reason.contains("not returned a receipt") || reason.contains("still waiting for a receipt");
+    }
+
     private static String blame(Exception exception) {
         if (exception == null || exception.getMessage() == null || exception.getMessage().isBlank()) {
             return "Shannon rejected that signature.";
@@ -4804,6 +4828,8 @@ final class WordChain implements Listener {
         final ConcurrentLinkedQueue<Flight> confirmQueue = new ConcurrentLinkedQueue<>();
         final AtomicBoolean sending = new AtomicBoolean();
         final AtomicBoolean confirming = new AtomicBoolean();
+        /** Last bag-fail chat line, so a pipe of failed writes does not spam the same message. */
+        String bagFailTold;
         final List<Hop> hops = new ArrayList<>();
         final ConcurrentLinkedQueue<Hop> castQueue = new ConcurrentLinkedQueue<>();
 

@@ -673,29 +673,34 @@ final class SkillChain implements Listener {
         }
         TransactionReceipt receipt = null;
         try {
-            receipt = plugin.wallets().waitForReceipt(hash);
+            receipt = plugin.wallets().peekReceipt(hash);
         } catch (Exception exception) {
             String why = String.valueOf(exception.getMessage());
             boolean reverted = why.contains("reverted");
             plugin.getLogger().warning(reverted
                     ? "Profile batch reverted " + hash + ", keeping it queued."
-                    : "Profile batch " + hash + " has no receipt: " + why);
-            boolean changed = false;
-            synchronized (profile) {
-                if (hash.equals(profile.skillTx) && (reverted || !plugin.wallets().transactionKnown(hash))) {
-                    if (reverted) {
+                    : "Profile batch " + hash + " receipt check failed: " + why);
+            if (reverted) {
+                boolean changed = false;
+                synchronized (profile) {
+                    if (hash.equals(profile.skillTx)) {
                         plugin.wallets().dropGasFor(profile.wallet);
+                        clearInflight(profile);
+                        changed = true;
                     }
-                    clearInflight(profile);
-                    changed = true;
                 }
-            }
-            if (changed) {
-                Bukkit.getScheduler().runTask(plugin, () -> plugin.profiles().save(profile));
+                if (changed) {
+                    Bukkit.getScheduler().runTask(plugin, () -> plugin.profiles().save(profile));
+                }
             } else {
-                // Still pending: do not send a second applyXp (the first may yet land). Flush will poll again.
                 plugin.getLogger().warning("Profile batch " + hash + " is still pending; will keep waiting, not sending a second applyXp.");
+                plugin.wallets().rebroadcast(hash);
             }
+            return;
+        }
+        if (receipt == null) {
+            // Still pending: do not send a second applyXp (the first may yet land). Flush will poll again.
+            plugin.wallets().rebroadcast(hash);
             return;
         }
         boolean changed = false;

@@ -48,7 +48,10 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.function.BiConsumer;
 
 final class WalletService {
     private static final BigInteger GAS_LIMIT = BigInteger.valueOf(21_000L);
@@ -93,6 +96,10 @@ final class WalletService {
     private final Object sponsorLock = new Object();
     private final Map<String, BigInteger> sponsorLocked = new ConcurrentHashMap<>();
     private final Map<String, Object> topUpLocks = new ConcurrentHashMap<>();
+    /** Raw signed payloads for in-flight hashes, so a dropped mempool view can be rebroadcast unchanged. */
+    private final Map<String, String> rawByHash = new ConcurrentHashMap<>();
+    private final Map<String, ReceiptWatch> receiptWatches = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicBoolean receiptPump = new java.util.concurrent.atomic.AtomicBoolean();
 
     WalletService(SomniaSkyblockPlugin plugin) {
         this.plugin = plugin;
@@ -697,15 +704,14 @@ final class WalletService {
                 plugin.getLogger().warning("Word write try " + attempt + " failed" + (hash == null ? "" : " tx " + hash) + ": " + trim(reason));
                 boolean retry = isNonceError(reason)
                         || reason.contains("reverted")
-                        || reason.contains("not returned a receipt")
                         || reason.toLowerCase(Locale.ROOT).contains("timeout")
                         || reason.toLowerCase(Locale.ROOT).contains("underpriced")
                         || reason.toLowerCase(Locale.ROOT).contains("already known");
-                if (!retry) {
+                // Never replace a still-open write with a new nonce just because a receipt is late.
+                if (reason.contains("not returned a receipt") || reason.contains("still waiting for a receipt")) {
                     throw exception;
                 }
-                // Do not retry a "no receipt" miss while the first hash may still be pending; waitForReceipt already waited until drop or land.
-                if (hash != null && reason.contains("not returned a receipt") && transactionKnown(hash)) {
+                if (!retry) {
                     throw exception;
                 }
                 String fromKey = credentials(profile).getAddress().toLowerCase(Locale.ROOT);
@@ -815,53 +821,168 @@ final class WalletService {
             lane.next = lane.next.add(BigInteger.ONE);
             lane.syncAt = System.currentTimeMillis();
             hash = sent.getTransactionHash();
+            if (hash != null && !hash.isBlank()) {
+                rawByHash.put(hash, Numeric.toHexString(signed));
+            }
         }
         EventTally.tx(profile, to, null);
         plugin.getLogger().info("Live sent " + hash + " " + from + " " + to);
         return hash;
     }
 
-    /** Soft wait: keep polling. If the tx is still pending after this, keep going up to RECEIPT_HARD_MS and beyond while it is known. */
-    private static final long RECEIPT_WAIT_MS = 120_000L;
-    /** Log and extend once we pass this; never treat a still-pending tx as a failed write. */
-    private static final long RECEIPT_HARD_MS = 180_000L;
+    /** Log interval while a sent tx still has no receipt. Never a fail deadline. */
+    private static final long RECEIPT_LOG_MS = 15_000L;
+    /** Rebroadcast the same raw payload if the node has forgotten it. */
+    private static final long REBROADCAST_MS = 20_000L;
+
+    private static final class ReceiptWatch {
+        final long start = System.currentTimeMillis();
+        final CompletableFuture<TransactionReceipt> future = new CompletableFuture<>();
+        volatile long lastLog;
+        volatile long lastBroadcast;
+        volatile long lastPoll;
+    }
 
     /**
-     * Polls until a receipt exists or the transaction has left the mempool without landing.
-     * A late status 1 is a success. Does not throw "no receipt" while eth_getTransactionByHash still finds the tx.
+     * Waits until a receipt exists. A late status 1 is a success. A revert still fails.
+     * A missing receipt or a temporarily empty mempool view is never treated as a failed write.
      */
     TransactionReceipt waitForReceipt(String hash) throws Exception {
-        long start = System.currentTimeMillis();
-        long nextLog = start + 15_000L;
-        long deadline = start + RECEIPT_WAIT_MS;
-        while (true) {
-            var found = web3.ethGetTransactionReceipt(hash).send().getTransactionReceipt();
-            if (found.isPresent()) {
-                TransactionReceipt receipt = found.get();
-                if (!receipt.isStatusOK()) {
-                    gasCache.clear();
-                    throw new IllegalStateException("Shannon reverted the signature.");
-                }
-                return receipt;
+        try {
+            return watchReceipt(hash).future.get();
+        } catch (ExecutionException exception) {
+            Throwable cause = exception.getCause();
+            if (cause instanceof Exception error) {
+                throw error;
             }
-            long now = System.currentTimeMillis();
-            if (now >= deadline) {
-                boolean known = transactionKnown(hash);
-                if (known) {
-                    if (now >= nextLog) {
-                        plugin.getLogger().warning("Still waiting for receipt " + hash + " after " + ((now - start) / 1000L)
-                                + " s (the tx is pending; not treating it as failed).");
-                        nextLog = now + 15_000L;
+            throw exception;
+        }
+    }
+
+    /** One receipt check, no waiting. Null if Shannon has not produced a receipt yet. Revert throws. */
+    TransactionReceipt peekReceipt(String hash) throws Exception {
+        if (hash == null || hash.isBlank()) {
+            return null;
+        }
+        var found = web3.ethGetTransactionReceipt(hash).send().getTransactionReceipt();
+        if (found.isEmpty()) {
+            return null;
+        }
+        TransactionReceipt receipt = found.get();
+        if (!receipt.isStatusOK()) {
+            throw new IllegalStateException("Shannon reverted the signature.");
+        }
+        return receipt;
+    }
+
+    /** Completes on the receipt pump thread. Only a revert completes exceptionally. */
+    void confirmWriteAsync(String hash, BiConsumer<TransactionReceipt, Exception> done) {
+        watchReceipt(hash).future.whenComplete((receipt, err) -> {
+            Exception fail = null;
+            if (err != null) {
+                fail = err instanceof Exception error ? error : new IllegalStateException(err);
+            } else if (receipt != null) {
+                plugin.getLogger().info("Word gas " + receipt.getGasUsed());
+            }
+            try {
+                done.accept(receipt, fail);
+            } catch (Exception exception) {
+                plugin.getLogger().warning("Receipt callback failed for " + hash + ": " + exception.getMessage());
+            }
+        });
+    }
+
+    /** Re-send the exact same signed tx (same nonce and data). Safe if the node already has it. */
+    void rebroadcast(String hash) {
+        if (hash == null || hash.isBlank()) {
+            return;
+        }
+        String raw = rawByHash.get(hash);
+        if (raw == null) {
+            return;
+        }
+        try {
+            EthSendTransaction sent = web3.ethSendRawTransaction(raw).send();
+            if (sent.hasError()) {
+                String reason = trim(sent.getError().getMessage());
+                String lower = reason.toLowerCase(Locale.ROOT);
+                if (lower.contains("already known") || lower.contains("known transaction") || lower.contains("already imported")) {
+                    return;
+                }
+                plugin.getLogger().warning("Rebroadcast of " + hash + " was rejected: " + reason);
+            } else {
+                plugin.getLogger().info("Rebroadcast the same raw tx " + hash);
+            }
+        } catch (Exception exception) {
+            plugin.getLogger().warning("Rebroadcast of " + hash + " failed: " + exception.getMessage());
+        }
+    }
+
+    private ReceiptWatch watchReceipt(String hash) {
+        if (hash == null || hash.isBlank()) {
+            ReceiptWatch missing = new ReceiptWatch();
+            missing.future.completeExceptionally(new IllegalStateException("Shannon has not returned a receipt yet."));
+            return missing;
+        }
+        ReceiptWatch watch = receiptWatches.computeIfAbsent(hash, ignored -> new ReceiptWatch());
+        startReceiptPump();
+        return watch;
+    }
+
+    private void startReceiptPump() {
+        if (!receiptPump.compareAndSet(false, true)) {
+            return;
+        }
+        plugin.getServer().getScheduler().runTaskTimerAsynchronously(plugin, this::pumpReceipts, 4L, 4L);
+    }
+
+    private void pumpReceipts() {
+        if (receiptWatches.isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        for (String hash : List.copyOf(receiptWatches.keySet())) {
+            ReceiptWatch watch = receiptWatches.get(hash);
+            if (watch == null || watch.future.isDone()) {
+                if (watch != null) {
+                    receiptWatches.remove(hash, watch);
+                }
+                continue;
+            }
+            // After the first seconds, poll each hash about twice a second so 30 players do not flood the RPC.
+            if (watch.lastPoll != 0L && now - watch.lastPoll < 400L && now - watch.start > 3_000L) {
+                continue;
+            }
+            watch.lastPoll = now;
+            try {
+                var found = web3.ethGetTransactionReceipt(hash).send().getTransactionReceipt();
+                if (found.isPresent()) {
+                    TransactionReceipt receipt = found.get();
+                    receiptWatches.remove(hash, watch);
+                    rawByHash.remove(hash);
+                    if (!receipt.isStatusOK()) {
+                        gasCache.clear();
+                        watch.future.completeExceptionally(new IllegalStateException("Shannon reverted the signature."));
+                    } else {
+                        watch.future.complete(receipt);
                     }
-                    deadline = now + 15_000L;
-                } else if (now < start + 5_000L) {
-                    // Right after send the public node can lag the mempool view; give it a moment.
-                    deadline = start + 5_000L;
-                } else {
-                    throw new IllegalStateException("Shannon has not returned a receipt yet.");
+                    continue;
+                }
+            } catch (Exception exception) {
+                // A read error is not a failed write; try again on the next tick.
+                continue;
+            }
+            if (now - watch.start >= RECEIPT_LOG_MS && now - watch.lastLog >= RECEIPT_LOG_MS) {
+                boolean known = transactionKnown(hash);
+                plugin.getLogger().warning("Still waiting for receipt " + hash + " after " + ((now - watch.start) / 1000L)
+                        + " s (" + (known ? "the tx is pending" : "the node does not currently show this hash")
+                        + "; not treating it as failed).");
+                watch.lastLog = now;
+                if (!known && now - watch.start >= REBROADCAST_MS && now - watch.lastBroadcast >= REBROADCAST_MS) {
+                    watch.lastBroadcast = now;
+                    rebroadcast(hash);
                 }
             }
-            Thread.sleep(40L);
         }
     }
 
