@@ -931,7 +931,7 @@ final class WalletService {
         return receipt;
     }
 
-    /** Completes on the receipt pump thread. Only a revert completes exceptionally. */
+    /** Completes on the receipt pump thread. A revert, or a nonce already used by another hash, completes exceptionally. */
     void confirmWriteAsync(String hash, BiConsumer<TransactionReceipt, Exception> done) {
         watchReceipt(hash).future.whenComplete((receipt, err) -> {
             Exception fail = null;
@@ -948,14 +948,14 @@ final class WalletService {
         });
     }
 
-    /** Re-send the exact same signed tx (same nonce and data). Safe if the node already has it. */
-    void rebroadcast(String hash) {
+    /** Re-send the exact same signed tx (same nonce and data). Safe if the node already has it. Returns the node error, or null. */
+    String rebroadcast(String hash) {
         if (hash == null || hash.isBlank()) {
-            return;
+            return null;
         }
         String raw = rawByHash.get(hash);
         if (raw == null) {
-            return;
+            return null;
         }
         try {
             EthSendTransaction sent = web3.ethSendRawTransaction(raw).send();
@@ -963,14 +963,51 @@ final class WalletService {
                 String reason = trim(sent.getError().getMessage());
                 String lower = reason.toLowerCase(Locale.ROOT);
                 if (lower.contains("already known") || lower.contains("known transaction") || lower.contains("already imported")) {
-                    return;
+                    return null;
                 }
                 plugin.getLogger().warning("Rebroadcast of " + hash + " was rejected: " + reason);
-            } else {
-                plugin.getLogger().info("Rebroadcast the same raw tx " + hash);
+                return reason;
             }
+            plugin.getLogger().info("Rebroadcast the same raw tx " + hash);
+            return null;
         } catch (Exception exception) {
             plugin.getLogger().warning("Rebroadcast of " + hash + " failed: " + exception.getMessage());
+            return exception.getMessage();
+        }
+    }
+
+    /**
+     * True when Shannon has already confirmed a later nonce, so this hash cannot land.
+     * A vanished hash alone is not enough; a consumed nonce means a different tx took that slot.
+     */
+    private boolean nonceConsumed(OpenTx open) {
+        if (open == null || open.from == null || open.nonce == null) {
+            return false;
+        }
+        try {
+            BigInteger latest = web3.ethGetTransactionCount(open.from, DefaultBlockParameterName.LATEST).send().getTransactionCount();
+            return latest.compareTo(open.nonce) > 0;
+        } catch (Exception exception) {
+            plugin.getLogger().warning("Nonce check failed for " + open.hash + ": " + exception.getMessage());
+            return false;
+        }
+    }
+
+    private void abandonConsumedNonce(String hash, ReceiptWatch watch, OpenTx open, String reason) {
+        plugin.getLogger().warning("Hash " + hash + " cannot land (" + trim(reason)
+                + "); nonce " + (open == null ? "?" : open.nonce) + " is already used. Releasing the receipt wait and reserved gas.");
+        forgetOpen(hash);
+        if (open != null && open.from != null) {
+            Lane lane = lanes.get(open.from);
+            if (lane != null) {
+                synchronized (lane.lock) {
+                    lane.next = null;
+                }
+            }
+        }
+        if (watch != null) {
+            receiptWatches.remove(hash, watch);
+            watch.future.completeExceptionally(new IllegalStateException("This signature's nonce was already used on Shannon."));
         }
     }
 
@@ -1088,15 +1125,27 @@ final class WalletService {
                 // A read error is not a failed write; try again on the next tick.
                 continue;
             }
+            OpenTx open = openByHash.get(hash);
+            boolean known = transactionKnown(hash);
+            if (!known && open != null && now - watch.start >= REBROADCAST_MS && nonceConsumed(open)) {
+                abandonConsumedNonce(hash, watch, open, "the node dropped this hash and a later nonce is already confirmed");
+                continue;
+            }
             if (now - watch.start >= RECEIPT_LOG_MS && now - watch.lastLog >= RECEIPT_LOG_MS) {
-                boolean known = transactionKnown(hash);
                 plugin.getLogger().warning("Still waiting for receipt " + hash + " after " + ((now - watch.start) / 1000L)
                         + " s (" + (known ? "the tx is pending" : "the node does not currently show this hash")
                         + "; not treating it as failed).");
                 watch.lastLog = now;
                 if (!known && now - watch.start >= REBROADCAST_MS && now - watch.lastBroadcast >= REBROADCAST_MS) {
                     watch.lastBroadcast = now;
-                    rebroadcast(hash);
+                    String rejected = rebroadcast(hash);
+                    if (rejected != null && isNonceError(rejected)) {
+                        OpenTx stuck = openByHash.get(hash);
+                        if (nonceConsumed(stuck)) {
+                            abandonConsumedNonce(hash, watch, stuck, rejected);
+                            continue;
+                        }
+                    }
                     healNonceGap(openByHash.get(hash));
                 }
             }

@@ -2274,6 +2274,7 @@ final class WordChain implements Listener {
     private static final int FLIGHT_SENT = 1;
     private static final int FLIGHT_OK = 2;
     private static final int FLIGHT_FAILED = 3;
+    private static final int FLIGHT_SUPERSEDED = 4;
 
     /** chain.bag-pipeline: "off", "dev" (dev-accounts only) or "all" (the default: every player). */
     private boolean pipelineOn(Player player) {
@@ -2400,7 +2401,10 @@ final class WordChain implements Listener {
                             + "); keeping the live bag and continuing to wait.");
                     return;
                 }
-                if (error != null) {
+                if (error != null && isNonceUsed(error)) {
+                    one.error = error;
+                    one.state = FLIGHT_SUPERSEDED;
+                } else if (error != null) {
                     one.error = error;
                     one.state = FLIGHT_FAILED;
                     seat.pipeFail = true;
@@ -2431,6 +2435,28 @@ final class WordChain implements Listener {
             }
             if (!seat.pipeFail) {
                 Flight front = seat.pipe.peekFirst();
+                if (front != null && front.state == FLIGHT_SUPERSEDED) {
+                    while (!seat.pipe.isEmpty() && seat.pipe.peekFirst().state == FLIGHT_SUPERSEDED) {
+                        Flight gone = seat.pipe.pollFirst();
+                        plugin.getLogger().warning("Bag write " + gone.hash
+                                + " lost its nonce to another signature; not rolling the bag back, reloading from Shannon.");
+                    }
+                    seat.flights = seat.pipe.size();
+                    seat.bagBusy = seat.flights > 0;
+                    Player player = plugin.getServer().getPlayer(id);
+                    if (player != null && !plugin.hold().offchain(player)) {
+                        String message = "A previous signature was replaced on Shannon. Reloading your bag from the chain.";
+                        if (!message.equals(seat.bagFailTold)) {
+                            seat.bagFailTold = message;
+                            tell(player, message, NamedTextColor.YELLOW);
+                        }
+                        login(player, false);
+                    }
+                    if (player != null && (seat.again || !seat.breaks.isEmpty() || !seat.places.isEmpty() || !seat.drops.isEmpty())) {
+                        schedule(player);
+                    }
+                    return;
+                }
                 if (front != null && front.state == FLIGHT_QUEUED) {
                     Profile profile = plugin.profiles().get(id);
                     if (noGas(front.error) && (profile == null || !plugin.wallets().canReserve(profile))) {
@@ -4842,6 +4868,11 @@ final class WordChain implements Listener {
         }
         String reason = exception.getMessage();
         return reason.contains("not returned a receipt") || reason.contains("still waiting for a receipt");
+    }
+
+    static boolean isNonceUsed(Exception exception) {
+        String m = exception == null || exception.getMessage() == null ? "" : exception.getMessage();
+        return m.contains("nonce was already used");
     }
 
     private static String blame(Exception exception) {
