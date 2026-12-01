@@ -1146,6 +1146,15 @@ final class WalletService {
                             continue;
                         }
                     }
+                    if (rejected != null && rejected.toLowerCase(Locale.ROOT).contains("insufficient")) {
+                        OpenTx stuck = openByHash.get(hash);
+                        if (stuck != null && topUpForRebroadcast(stuck)) {
+                            rejected = rebroadcast(hash);
+                            if (rejected == null) {
+                                plugin.getLogger().info("Rebroadcast of " + hash + " after a Booster Cookie top-up.");
+                            }
+                        }
+                    }
                     healNonceGap(openByHash.get(hash));
                 }
             }
@@ -1259,25 +1268,20 @@ final class WalletService {
         if (snap != null && System.currentTimeMillis() - snap.at <= GAS_TTL_MS && snap.gas() != null) {
             return snap.gas();
         }
-        BigInteger used = lastGasUsed.get(key);
-        if (used != null && used.signum() > 0) {
-            return limitFromUsed(used);
-        }
         return null;
     }
 
     /**
-     * A successful SkyWord.write uses ~92k net, but guarded() first STATICCALLs SkyKeys.exported().
-     * A cap of 2x last used left that call short of gas, the write reverted, and the player saw a rollback.
-     * Keep a wide ceiling, still far below Shannon's ~1.14M estimate.
+     * Shannon's eth_estimateGas for SkyWord.write is ~1.10M-1.25M. A successful write uses only ~69k-92k,
+     * but tightening the limit to a multiple of that used gas makes SkyKeys.exported() in guarded()
+     * run out of gas (observed at 184,928, 551,560 and 926,240). Use the estimate with a 30% pad.
      */
-    private BigInteger limitFromUsed(BigInteger used) {
-        BigInteger limited = used.multiply(BigInteger.valueOf(8));
-        BigInteger floor = BigInteger.valueOf(500_000L);
-        if (limited.compareTo(floor) < 0) {
-            limited = floor;
+    private BigInteger paddedEstimate(BigInteger estimated) {
+        if (estimated == null || estimated.signum() <= 0) {
+            return estimated;
         }
-        return limited.compareTo(GAS_CAP) > 0 ? GAS_CAP : limited;
+        BigInteger padded = estimated.multiply(BigInteger.valueOf(13)).divide(BigInteger.TEN);
+        return padded.compareTo(GAS_CAP) > 0 ? GAS_CAP : padded;
     }
 
     /**
@@ -1301,27 +1305,10 @@ final class WalletService {
     }
 
     /**
-     * Shannon's eth_estimateGas for SkyWord.write has been ~1.14M when the write uses ~92k.
-     * Prefer a learned cap (8x last used, at least 500k) when the estimate is far above it.
+     * Keep the signed gas limit at Shannon's estimate (plus a 30% pad), never a multiple of last gasUsed.
      */
     private BigInteger boundGas(String from, String to, BigInteger estimated, String gasKey) {
-        if (estimated == null || estimated.signum() <= 0) {
-            return estimated;
-        }
-        BigInteger used = gasKey == null ? null : lastGasUsed.get(gasKey);
-        if (used == null && from != null && to != null) {
-            used = lastGasUsedByContract.get(from.toLowerCase(Locale.ROOT) + "|" + to.toLowerCase(Locale.ROOT));
-        }
-        if (used == null || used.signum() <= 0) {
-            return estimated;
-        }
-        BigInteger limited = limitFromUsed(used);
-        if (estimated.compareTo(limited) <= 0) {
-            return estimated;
-        }
-        plugin.getLogger().warning("Shannon gas estimate " + estimated + " is far above last used " + used
-                + "; signing with limit " + limited + ".");
-        return limited;
+        return paddedEstimate(estimated);
     }
 
     private void noteGasUsed(OpenTx open, BigInteger used) {
@@ -1330,7 +1317,9 @@ final class WalletService {
         }
         if (open.gasKey != null) {
             lastGasUsed.put(open.gasKey, used);
-            gasCache.put(open.gasKey, new GasSnap(limitFromUsed(used), System.currentTimeMillis(), used));
+            // Keep the signed limit that actually landed, not a tighter multiple of gasUsed.
+            BigInteger limit = open.gasLimit != null && open.gasLimit.signum() > 0 ? open.gasLimit : paddedEstimate(used);
+            gasCache.put(open.gasKey, new GasSnap(limit, System.currentTimeMillis(), used));
         }
         if (open.from != null && open.to != null) {
             lastGasUsedByContract.put(open.from + "|" + open.to.toLowerCase(Locale.ROOT), used);
@@ -1404,13 +1393,9 @@ final class WalletService {
     BigInteger typicalBagFee(String from) {
         BigInteger maxFee = maxFee();
         if (from == null) {
-            return BigInteger.valueOf(1_200_000L).multiply(maxFee);
+            return BigInteger.valueOf(1_600_000L).multiply(maxFee);
         }
         String prefix = from.toLowerCase(Locale.ROOT) + "|" + (wordContract() == null ? "" : wordContract().toLowerCase(Locale.ROOT)) + "|";
-        BigInteger used = lastGasUsedByContract.get(from.toLowerCase(Locale.ROOT) + "|" + (wordContract() == null ? "" : wordContract().toLowerCase(Locale.ROOT)));
-        if (used != null && used.signum() > 0) {
-            return limitFromUsed(used).multiply(maxFee);
-        }
         BigInteger cached = null;
         for (Map.Entry<String, GasSnap> e : gasCache.entrySet()) {
             if (e.getKey().startsWith(prefix) && e.getValue() != null && e.getValue().gas() != null) {
@@ -1419,9 +1404,9 @@ final class WalletService {
             }
         }
         if (cached != null && cached.signum() > 0) {
-            return boundGas(from, wordContract(), cached, null).multiply(maxFee);
+            return cached.multiply(maxFee);
         }
-        return BigInteger.valueOf(1_200_000L).multiply(maxFee);
+        return BigInteger.valueOf(1_600_000L).multiply(maxFee);
     }
 
     /** Forget every cached gas limit (a write reverted: the next one of each shape is estimated again). */
@@ -2256,14 +2241,50 @@ final class WalletService {
      * The topped-up STT is recorded as locked: it pays gas but /withdraw and value payments can never spend it
      * (see lockedSponsored). The value of a write (bids, fees) is never sponsored. Returns the balance to use.
      */
+    /** Online profile for this purse, so a rebroadcast can request a Booster Cookie top-up. */
+    private Profile profileForWallet(String wallet) {
+        if (wallet == null || wallet.isBlank()) {
+            return null;
+        }
+        String key = wallet.toLowerCase(Locale.ROOT);
+        for (Player player : plugin.getServer().getOnlinePlayers()) {
+            Profile profile = plugin.profiles().get(player.getUniqueId());
+            if (profile != null && profile.wallet != null && key.equals(profile.wallet.toLowerCase(Locale.ROOT))) {
+                return profile;
+            }
+        }
+        return null;
+    }
+
+    /** Top up a cookie purse so a vanished raw tx can be rebroadcast. True when the balance now covers that fee. */
+    private boolean topUpForRebroadcast(OpenTx open) {
+        if (open == null || open.from == null) {
+            return false;
+        }
+        Profile profile = profileForWallet(open.from);
+        if (profile == null) {
+            return false;
+        }
+        try {
+            BigInteger fee = open.fee();
+            BigInteger before = readBalance(open.from);
+            BigInteger after = sponsored(profile, open.from, before, fee, fee);
+            return after != null && after.compareTo(fee) >= 0;
+        } catch (Exception exception) {
+            plugin.getLogger().warning("Gas sponsor for rebroadcast of " + open.hash + " failed: " + exception.getMessage());
+            return false;
+        }
+    }
+
     private BigInteger sponsored(Profile profile, String from, BigInteger balance, BigInteger need, BigInteger gasPart) {
-        if (balance.compareTo(need) >= 0 || plugin.cookies() == null || !plugin.cookies().active(profile)) {
+        BigInteger target = need.max(typicalBagFee(from).multiply(BigInteger.valueOf(12L)));
+        if (plugin.cookies() == null || !plugin.cookies().active(profile)) {
             return balance;
         }
-        BigInteger missing = need.subtract(balance);
-        if (missing.compareTo(gasPart) > 0) {
+        if (balance.compareTo(need) >= 0 && balance.compareTo(target) >= 0) {
             return balance;
         }
+        BigInteger missing = target.max(need).subtract(balance);
         String key = sponsorKey(from);
         if (!plugin.getConfig().getBoolean("cookie.sponsor-exported-keys", false) && keyLeftServer(from)) {
             return balance;
@@ -2273,12 +2294,12 @@ final class WalletService {
             try {
                 // A write on another thread may have topped this purse up while we waited for the lock.
                 BigInteger fresh = readBalance(from);
-                if (fresh.compareTo(need) >= 0) {
+                if (fresh.compareTo(need) >= 0 && fresh.compareTo(target) >= 0) {
                     return fresh;
                 }
-                missing = need.subtract(fresh);
-                // A float that lasts a few hundred writes, so a busy Booster needs a top-up every few seconds, not every write.
-                BigInteger topUp = sponsorTopUpWei().max(need.shiftLeft(3)).max(missing);
+                missing = target.max(need).subtract(fresh);
+                // Cover 12 in-flight bag writes (pipeline depth), at least the configured 0.1 STT float.
+                BigInteger topUp = sponsorTopUpWei().max(target).max(need.shiftLeft(3)).max(missing);
                 Credentials admin = sponsorCredentials();
                 if (admin == null) {
                     return fresh;
