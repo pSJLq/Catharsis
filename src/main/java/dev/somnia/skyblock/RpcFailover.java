@@ -9,11 +9,16 @@ import org.web3j.protocol.core.Response;
 import org.web3j.protocol.http.HttpService;
 import org.web3j.protocol.websocket.events.Notification;
 
+import okhttp3.ConnectionPool;
+import okhttp3.Dispatcher;
+import okhttp3.OkHttpClient;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 
 /**
@@ -31,11 +36,30 @@ final class RpcFailover implements Web3jService {
     private volatile int active;
     private volatile long switchedAt;
 
+    /**
+     * Shared HTTP client: many players poll receipts and send at once.
+     * The default OkHttp per-host limit is 5, which would queue the 30th player's RPC behind the others.
+     */
+    private static final OkHttpClient HTTP = rpcClient();
+
+    private static OkHttpClient rpcClient() {
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(256);
+        dispatcher.setMaxRequestsPerHost(128);
+        return new OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(new ConnectionPool(64, 5, TimeUnit.MINUTES))
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .build();
+    }
+
     RpcFailover(List<String> urls, Logger log) {
         this.urls = List.copyOf(urls);
         this.log = log;
         for (String url : this.urls) {
-            services.add(new HttpService(url));
+            services.add(new HttpService(url, HTTP, false));
         }
     }
 

@@ -26,7 +26,7 @@ chain:
   old-skills-contract: "0x891361C58ab3b81c2F6469a9F61011ca6fa4E72d"
   skills-version: 4
   gas-limit: 8000000
-  bag-pipeline: dev        # several bag writes in flight per player: off | dev (dev-accounts only) | all
+  bag-pipeline: all        # several bag writes in flight per player: off | dev (dev-accounts only) | all (default)
   max-fee-gwei: 20         # cap; the fee itself follows eth_gasPrice (+ a safety margin)
 
 # Booster Cookie: bought with SOMI on Somnia mainnet from the player's own purse, 4 days of buff per cookie.

@@ -21,6 +21,8 @@ const WORD = chain.word ? ethers.getAddress(chain.word) : null;
 const AOTV = chain.aotv ? ethers.getAddress(chain.aotv) : null;
 const WORD_L = WORD ? WORD.toLowerCase() : '';
 const AOTV_L = AOTV ? AOTV.toLowerCase() : '';
+const SKILLS = chain.skills ? ethers.getAddress(chain.skills) : null;
+const SKILLS_L = SKILLS ? SKILLS.toLowerCase() : '';
 const PORT = 8787;
 const CDN = 'https://cdn.jsdelivr.net/gh/InventivetalentDev/minecraft-assets@1.21.4/assets/minecraft/textures/';
 
@@ -139,6 +141,7 @@ function kindOf(to) {
   if (address === HOLD) return 'Inventory';
   if (address === GEAR) return 'Gear';
   if (address === ISLAND) return 'Island';
+  if (SKILLS_L && address === SKILLS_L) return 'Profile';
   return 'Transaction';
 }
 
@@ -511,6 +514,7 @@ async function bagLoop() {
 }
 
 const sentRe = /Live sent (0x[0-9a-fA-F]{64})(?:\s+(0x[0-9a-fA-F]{40}))?(?:\s+(0x[0-9a-fA-F]{40}))?/;
+const realmSentRe = /Realm sent (0x[0-9a-fA-F]{64}) (\S+) from (0x[0-9a-fA-F]{40})/;
 
 function tailLog() {
   let offset = 0;
@@ -556,6 +560,8 @@ function tailLog() {
       carry = carry.slice(nl + 1);
       const match = line.match(sentRe);
       if (match) noteSent(match[1], match[2], match[3]);
+      const realm = line.match(realmSentRe);
+      if (realm) noteSent(realm[1], realm[3], SKILLS);
     }
   }, 80);
 }
@@ -698,7 +704,7 @@ async function serveIcon(req, res, name) {
 }
 
 const SHANNON = 'https://shannon-explorer.somnia.network';
-const WATCH = [chain.island, chain.hold, chain.gear, chain.word, chain.aotv].filter(Boolean).map((address) => ethers.getAddress(address));
+const WATCH = [chain.island, chain.hold, chain.gear, chain.word, chain.aotv, chain.skills].filter(Boolean).map((address) => ethers.getAddress(address));
 const CONTRACTS = [
   { name: 'Island', address: ethers.getAddress(chain.island), role: 'Island deeds (ERC-721), co-op and the Island Market' },
   { name: 'Hold', address: HOLD_PRETTY, role: 'Bags and chests' },

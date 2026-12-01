@@ -37,7 +37,7 @@ final class SkillChain implements Listener {
     static final int MAX_ENTRIES = 64;
     static final long MAX_AMOUNT = 1_000_000L;
     static final long MAX_TASK = 10_000L;
-    private static final long INFLIGHT_GIVE_UP_MS = 300_000L;
+    private static final long INFLIGHT_GIVE_UP_MS = 180_000L;
     private static final long HINT_EVERY_MS = 120_000L;
 
     /** For the static collection views (Collects.shared). */
@@ -671,7 +671,33 @@ final class SkillChain implements Listener {
         if (hash == null) {
             return;
         }
-        TransactionReceipt receipt = plugin.wallets().waitReceipt(hash, once ? 20 : 60);
+        TransactionReceipt receipt = null;
+        try {
+            receipt = plugin.wallets().waitForReceipt(hash);
+        } catch (Exception exception) {
+            String why = String.valueOf(exception.getMessage());
+            boolean reverted = why.contains("reverted");
+            plugin.getLogger().warning(reverted
+                    ? "Profile batch reverted " + hash + ", keeping it queued."
+                    : "Profile batch " + hash + " has no receipt: " + why);
+            boolean changed = false;
+            synchronized (profile) {
+                if (hash.equals(profile.skillTx) && (reverted || !plugin.wallets().transactionKnown(hash))) {
+                    if (reverted) {
+                        plugin.wallets().dropGasFor(profile.wallet);
+                    }
+                    clearInflight(profile);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                Bukkit.getScheduler().runTask(plugin, () -> plugin.profiles().save(profile));
+            } else {
+                // Still pending: do not send a second applyXp (the first may yet land). Flush will poll again.
+                plugin.getLogger().warning("Profile batch " + hash + " is still pending; will keep waiting, not sending a second applyXp.");
+            }
+            return;
+        }
         boolean changed = false;
         synchronized (profile) {
             if (!hash.equals(profile.skillTx)) {
@@ -696,11 +722,7 @@ final class SkillChain implements Listener {
                 changed = true;
             } else if (receipt != null) {
                 plugin.getLogger().warning("Profile batch reverted " + hash + ", keeping it queued.");
-                plugin.wallets().dropGasCache();
-                clearInflight(profile);
-                changed = true;
-            } else if (System.currentTimeMillis() - profile.skillTxAt > INFLIGHT_GIVE_UP_MS) {
-                plugin.getLogger().warning("Profile batch " + hash + " has no receipt after 5 min, sending again.");
+                plugin.wallets().dropGasFor(profile.wallet);
                 clearInflight(profile);
                 changed = true;
             }

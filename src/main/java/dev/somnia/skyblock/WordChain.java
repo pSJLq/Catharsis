@@ -1986,7 +1986,7 @@ final class WordChain implements Listener {
             if (online != null) {
                 flush(online);
             }
-        }, pipelineOn(player) ? 1L : 2L).getTaskId();
+        }, pipelineOn(player) ? 0L : 2L).getTaskId();
     }
 
     private void flush(Player player) {
@@ -2011,109 +2011,112 @@ final class WordChain implements Listener {
     }
 
     private void sendWorld(Player player, Seat seat) {
-        BigInteger[] target = base(seat);
-        List<PendingBreak> breaks = new ArrayList<>();
-        List<PendingPlace> places = new ArrayList<>();
-        List<PendingDrop> drops = new ArrayList<>();
+        int sent = 0;
         boolean toldFull = false;
         boolean rejected = false;
-        for (PendingBreak pending : new ArrayList<>(seat.breaks)) {
-            BigInteger[] trial = copy(target);
-            if (!applyBreak(trial, pending)) {
-                seat.breaks.remove(pending);
-                seat.held.remove(pending.key);
-                restoreBlock(pending.location, pending.rollback);
-                rejected = true;
-                if (!toldFull) {
-                    tell(player, "Your inventory is full.", NamedTextColor.RED);
-                    toldFull = true;
+        while (true) {
+            if (sent > 0 && !canPipe(player, seat)) {
+                if (!seat.breaks.isEmpty() || !seat.places.isEmpty() || !seat.drops.isEmpty()) {
+                    seat.again = true;
                 }
-                continue;
-            }
-            if (dirty(committed(seat), trial).size() > 8) {
                 break;
             }
-            target = trial;
-            breaks.add(pending);
-        }
-        for (PendingPlace pending : new ArrayList<>(seat.places)) {
-            if (!breaks.isEmpty() && !places.isEmpty()) {
+            BigInteger[] target = base(seat);
+            List<PendingBreak> breaks = new ArrayList<>();
+            List<PendingPlace> places = new ArrayList<>();
+            List<PendingDrop> drops = new ArrayList<>();
+            if (!seat.breaks.isEmpty()) {
+                PendingBreak pending = seat.breaks.get(0);
+                BigInteger[] trial = copy(target);
+                if (!applyBreak(trial, pending)) {
+                    seat.breaks.remove(pending);
+                    seat.held.remove(pending.key);
+                    restoreBlock(pending.location, pending.rollback);
+                    rejected = true;
+                    if (!toldFull) {
+                        tell(player, "Your inventory is full.", NamedTextColor.RED);
+                        toldFull = true;
+                    }
+                    continue;
+                }
+                target = trial;
+                breaks.add(pending);
+            } else if (!seat.places.isEmpty()) {
+                PendingPlace pending = seat.places.get(0);
+                BigInteger[] trial = copy(target);
+                if (!applyPlace(trial, pending)) {
+                    seat.places.remove(pending);
+                    releasePlace(seat, pending.key);
+                    undoPlace(pending);
+                    rejected = true;
+                    tell(player, "That block is not in the signed inventory.", NamedTextColor.RED);
+                    continue;
+                }
+                target = trial;
+                places.add(pending);
+            } else if (!seat.drops.isEmpty()) {
+                PendingDrop pending = seat.drops.get(0);
+                if (pending.slot >= 0 && pending.slot < BAG && isAotv(target[pending.slot])) {
+                    seat.drops.remove(pending);
+                    tell(player, "The sword stays in the bag.", NamedTextColor.YELLOW);
+                    continue;
+                }
+                BigInteger[] trial = copy(target);
+                if (!applyDrop(trial, pending)) {
+                    seat.drops.remove(pending);
+                    rejected = true;
+                    tell(player, "That item is not signed into that slot yet.", NamedTextColor.RED);
+                    continue;
+                }
+                target = trial;
+                drops.add(pending);
+            } else {
+                if (sent == 0) {
+                    if (rejected) {
+                        show(player, seat);
+                    }
+                    sendClick(player, seat);
+                }
                 break;
             }
-            BigInteger[] trial = copy(target);
-            if (!applyPlace(trial, pending)) {
-                seat.places.remove(pending);
-                releasePlace(seat, pending.key);
-                undoPlace(pending);
-                rejected = true;
-                tell(player, "That block is not in the signed inventory.", NamedTextColor.RED);
+            if (dirty(committed(seat), target).isEmpty()) {
+                for (PendingBreak pending : breaks) {
+                    seat.breaks.remove(pending);
+                    seat.held.remove(pending.key);
+                    if (pending.items.length == 0) {
+                        pending.location.getBlock().setType(Material.AIR);
+                    }
+                    if (pending.forgetPlaced) {
+                        placed.remove(pending.key);
+                    }
+                }
+                for (PendingPlace pending : places) {
+                    seat.places.remove(pending);
+                    releasePlace(seat, pending.key);
+                    if (pending.mark) {
+                        placed.add(pending.key);
+                    }
+                    refreshPlace(pending);
+                }
+                seat.drops.removeAll(drops);
+                show(player, seat);
                 continue;
             }
-            if (dirty(committed(seat), trial).size() > 8) {
+            if (seat.flights > 0 && !pipeable(player, seat, target)) {
+                // In-flight writes and this action cannot ride the pipeline (several batches, a blade, a collection word):
+                // leave it pending; the last flight to land schedules it.
+                seat.again = true;
                 break;
             }
-            target = trial;
-            places.add(pending);
-        }
-        for (PendingDrop pending : new ArrayList<>(seat.drops)) {
-            if (pending.slot >= 0 && pending.slot < BAG && isAotv(target[pending.slot])) {
-                seat.drops.remove(pending);
-                tell(player, "The sword stays in the bag.", NamedTextColor.YELLOW);
-                continue;
-            }
-            BigInteger[] trial = copy(target);
-            if (!applyDrop(trial, pending)) {
-                seat.drops.remove(pending);
-                rejected = true;
-                tell(player, "That item is not signed into that slot yet.", NamedTextColor.RED);
-                continue;
-            }
-            if (dirty(committed(seat), trial).size() > 8) {
-                break;
-            }
-            target = trial;
-            drops.add(pending);
-        }
-        if (rejected) {
-            show(player, seat);
-        }
-        if (breaks.isEmpty() && places.isEmpty() && drops.isEmpty()) {
-            sendClick(player, seat);
-            return;
-        }
-        if (dirty(committed(seat), target).isEmpty()) {
-            for (PendingBreak pending : breaks) {
-                seat.breaks.remove(pending);
-                seat.held.remove(pending.key);
-                if (pending.items.length == 0) {
-                    pending.location.getBlock().setType(Material.AIR);
-                }
-                if (pending.forgetPlaced) {
-                    placed.remove(pending.key);
-                }
-            }
-            for (PendingPlace pending : places) {
-                seat.places.remove(pending);
-                releasePlace(seat, pending.key);
-                if (pending.mark) {
-                    placed.add(pending.key);
-                }
-                refreshPlace(pending);
-            }
+            seat.breaks.removeAll(breaks);
+            seat.places.removeAll(places);
             seat.drops.removeAll(drops);
+            sendLayout(player, seat, target, breaks, places, drops);
+            sent++;
+        }
+        if (rejected && sent == 0) {
             show(player, seat);
-            return;
         }
-        if (seat.flights > 0 && !pipeable(player, seat, target)) {
-            // Writes are in flight and this one cannot ride the pipeline (several batches, a blade, a collection word):
-            // leave it pending; the last flight to land schedules it.
-            seat.again = true;
-            return;
-        }
-        seat.breaks.removeAll(breaks);
-        seat.places.removeAll(places);
-        seat.drops.removeAll(drops);
-        sendLayout(player, seat, target, breaks, places, drops);
     }
 
     /**
@@ -2242,22 +2245,24 @@ final class WordChain implements Listener {
     }
 
     // ===== Pipelined world writes =====
-    // Several SkyWord.write txs can be in flight for one player (PIPE_MAX). Each flight is one batch (at most 8 slots,
-    // plain stacks only) built on the bag the previous flight left (seat.pipeWords). write() sets absolute values and
-    // the purse's nonces keep the flights in order. Sends are serial per player, receipts are checked in order, and
-    // flights are settled in order. The first failure stops new sends, waits for everything in flight to resolve and
-    // then settles all flights in order: the landed ones apply their slots, the failed ones roll back exactly like a
-    // single failed write (blocks restored, bag repainted from the signed state).
+    // Several SkyWord.write txs can be in flight for one player (PIPE_MAX). Each flight is one gameplay action
+    // (one break, place or drop) as one write, built on the bag the previous flight left (seat.pipeWords). write()
+    // sets absolute values and the purse's nonces keep the flights in order. Sends are serial per player (nonce
+    // order only); receipt waits run in parallel per flight and never share a queue with another player. Flights
+    // are settled in order. The first real failure (revert or a dropped tx) stops new sends, waits for everything
+    // in flight to resolve and then settles all flights in order: the landed ones apply their slots, the failed
+    // ones roll back exactly like a single failed write (blocks restored, bag repainted from the signed state).
+    // A late receipt with status 1 is a success, never a rollback.
 
-    private static final int PIPE_MAX = 6;
+    private static final int PIPE_MAX = 12;
     private static final int FLIGHT_QUEUED = 0;
     private static final int FLIGHT_SENT = 1;
     private static final int FLIGHT_OK = 2;
     private static final int FLIGHT_FAILED = 3;
 
-    /** chain.bag-pipeline: "off", "dev" (dev-accounts only, the default) or "all". */
+    /** chain.bag-pipeline: "off", "dev" (dev-accounts only) or "all" (the default: every player). */
     private boolean pipelineOn(Player player) {
-        String mode = plugin.getConfig().getString("chain.bag-pipeline", "dev");
+        String mode = plugin.getConfig().getString("chain.bag-pipeline", "all");
         if (mode == null) {
             return false;
         }
@@ -2352,30 +2357,21 @@ final class WordChain implements Listener {
     }
 
     private void pumpConfirms(UUID id, Seat seat) {
-        if (!seat.confirming.compareAndSet(false, true)) {
-            return;
+        Flight flight;
+        while ((flight = seat.confirmQueue.poll()) != null) {
+            Flight one = flight;
+            plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+                try {
+                    plugin.wallets().confirmWrite(one.hash);
+                    one.state = FLIGHT_OK;
+                } catch (Exception exception) {
+                    one.error = exception;
+                    one.state = FLIGHT_FAILED;
+                    seat.pipeFail = true;
+                }
+                plugin.getServer().getScheduler().runTask(plugin, () -> settle(id));
+            });
         }
-        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
-            try {
-                Flight flight;
-                while ((flight = seat.confirmQueue.poll()) != null) {
-                    try {
-                        plugin.wallets().confirmWrite(flight.hash);
-                        flight.state = FLIGHT_OK;
-                    } catch (Exception exception) {
-                        flight.error = exception;
-                        flight.state = FLIGHT_FAILED;
-                        seat.pipeFail = true;
-                    }
-                    plugin.getServer().getScheduler().runTask(plugin, () -> settle(id));
-                }
-            } finally {
-                seat.confirming.set(false);
-                if (!seat.confirmQueue.isEmpty()) {
-                    pumpConfirms(id, seat);
-                }
-            }
-        });
     }
 
     /** Main thread. Settles resolved flights in order; after a failure waits until every flight has resolved. */

@@ -593,8 +593,9 @@ final class WalletService {
                 if (!retry) {
                     throw exception;
                 }
-                gasCache.clear();
-                Lane lane = lanes.get(credentials(profile).getAddress().toLowerCase(Locale.ROOT));
+                String fromKey = credentials(profile).getAddress().toLowerCase(Locale.ROOT);
+                dropGasFor(fromKey);
+                Lane lane = lanes.get(fromKey);
                 if (lane != null) {
                     synchronized (lane.lock) {
                         lane.next = null;
@@ -606,7 +607,7 @@ final class WalletService {
         throw last;
     }
 
-    /** Waits for the receipt of a submitWords hash; throws when it reverts or does not land within 12 s. */
+    /** Waits for the receipt of a submitWords hash; throws when it reverts or the tx is dropped. A late status 1 is success. */
     TransactionReceipt confirmWrite(String hash) throws Exception {
         TransactionReceipt receipt = waitForReceipt(hash);
         plugin.getLogger().info("Word gas " + receipt.getGasUsed());
@@ -703,8 +704,13 @@ final class WalletService {
                 if (!retry) {
                     throw exception;
                 }
-                gasCache.clear();
-                Lane lane = lanes.get(credentials(profile).getAddress().toLowerCase(Locale.ROOT));
+                // Do not retry a "no receipt" miss while the first hash may still be pending; waitForReceipt already waited until drop or land.
+                if (hash != null && reason.contains("not returned a receipt") && transactionKnown(hash)) {
+                    throw exception;
+                }
+                String fromKey = credentials(profile).getAddress().toLowerCase(Locale.ROOT);
+                dropGasFor(fromKey);
+                Lane lane = lanes.get(fromKey);
                 if (lane != null) {
                     synchronized (lane.lock) {
                         lane.next = null;
@@ -815,9 +821,20 @@ final class WalletService {
         return hash;
     }
 
-    private TransactionReceipt waitForReceipt(String hash) throws Exception {
-        long deadline = System.currentTimeMillis() + 12_000L;
-        while (System.currentTimeMillis() < deadline) {
+    /** Soft wait: keep polling. If the tx is still pending after this, keep going up to RECEIPT_HARD_MS and beyond while it is known. */
+    private static final long RECEIPT_WAIT_MS = 120_000L;
+    /** Log and extend once we pass this; never treat a still-pending tx as a failed write. */
+    private static final long RECEIPT_HARD_MS = 180_000L;
+
+    /**
+     * Polls until a receipt exists or the transaction has left the mempool without landing.
+     * A late status 1 is a success. Does not throw "no receipt" while eth_getTransactionByHash still finds the tx.
+     */
+    TransactionReceipt waitForReceipt(String hash) throws Exception {
+        long start = System.currentTimeMillis();
+        long nextLog = start + 15_000L;
+        long deadline = start + RECEIPT_WAIT_MS;
+        while (true) {
             var found = web3.ethGetTransactionReceipt(hash).send().getTransactionReceipt();
             if (found.isPresent()) {
                 TransactionReceipt receipt = found.get();
@@ -827,9 +844,38 @@ final class WalletService {
                 }
                 return receipt;
             }
-            Thread.sleep(30L);
+            long now = System.currentTimeMillis();
+            if (now >= deadline) {
+                boolean known = transactionKnown(hash);
+                if (known) {
+                    if (now >= nextLog) {
+                        plugin.getLogger().warning("Still waiting for receipt " + hash + " after " + ((now - start) / 1000L)
+                                + " s (the tx is pending; not treating it as failed).");
+                        nextLog = now + 15_000L;
+                    }
+                    deadline = now + 15_000L;
+                } else if (now < start + 5_000L) {
+                    // Right after send the public node can lag the mempool view; give it a moment.
+                    deadline = start + 5_000L;
+                } else {
+                    throw new IllegalStateException("Shannon has not returned a receipt yet.");
+                }
+            }
+            Thread.sleep(40L);
         }
-        throw new IllegalStateException("Shannon has not returned a receipt yet.");
+    }
+
+    /** True when Shannon still has this tx (mempool or a block). */
+    boolean transactionKnown(String hash) {
+        if (hash == null || hash.isBlank()) {
+            return false;
+        }
+        try {
+            return web3.ethGetTransactionByHash(hash).send().getTransaction().isPresent();
+        } catch (Exception exception) {
+            // A read error is not proof that the tx is gone; the caller should keep waiting.
+            return true;
+        }
     }
 
     private String call(String from, String to, Function function) throws IOException {
@@ -944,6 +990,15 @@ final class WalletService {
     /** Forget every cached gas limit (a write reverted: the next one of each shape is estimated again). */
     void dropGasCache() {
         gasCache.clear();
+    }
+
+    /** Forget cached gas limits for one purse only, so another player's estimates stay warm. */
+    void dropGasFor(String from) {
+        if (from == null || from.isBlank()) {
+            return;
+        }
+        String prefix = from.toLowerCase(java.util.Locale.ROOT) + "|";
+        gasCache.keySet().removeIf(key -> key.startsWith(prefix));
     }
 
     /** Purse balance from the last read (at most BALANCE_TTL_MS old) when it covers twice the fee; a fresh read otherwise. */
@@ -1805,7 +1860,7 @@ final class WalletService {
                     lane.syncAt = System.currentTimeMillis();
                     hash = sent.getTransactionHash();
                 }
-                TransactionReceipt receipt = waitReceipt(hash, 120);
+                TransactionReceipt receipt = waitForReceipt(hash);
                 if (receipt == null || !receipt.isStatusOK()) {
                     throw new IllegalStateException("top-up " + hash + " did not land");
                 }
