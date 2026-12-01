@@ -2312,9 +2312,13 @@ final class WordChain implements Listener {
 
     /** True when a flush may send another world write while earlier ones are still in flight. */
     private boolean canPipe(Player player, Seat seat) {
-        return seat.flights > 0 && seat.flights < PIPE_MAX && !seat.pipeFail && pipelineOn(player)
+        if (!(seat.flights > 0 && seat.flights < PIPE_MAX && !seat.pipeFail && pipelineOn(player)
                 && !seat.trustLocal && seat.trusted == null && !seat.clearing
-                && (!seat.breaks.isEmpty() || !seat.places.isEmpty() || !seat.drops.isEmpty());
+                && (!seat.breaks.isEmpty() || !seat.places.isEmpty() || !seat.drops.isEmpty()))) {
+            return false;
+        }
+        Profile profile = plugin.profiles().get(player.getUniqueId());
+        return plugin.wallets().canReserve(profile);
     }
 
     private void sendPipelined(
@@ -2342,6 +2346,7 @@ final class WordChain implements Listener {
             return;
         }
         plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+            boolean heldForGas = false;
             try {
                 Flight flight;
                 while ((flight = seat.sendQueue.poll()) != null) {
@@ -2356,6 +2361,19 @@ final class WordChain implements Listener {
                         seat.confirmQueue.add(flight);
                         pumpConfirms(id, seat);
                     } catch (Exception exception) {
+                        if (noGas(exception)) {
+                            // Not sent. Keep earlier in-flight writes; retry this one when reserved STT is freed.
+                            flight.error = exception;
+                            flight.state = FLIGHT_QUEUED;
+                            seat.again = true;
+                            Flight rest;
+                            while ((rest = seat.sendQueue.poll()) != null) {
+                                rest.error = exception;
+                                rest.state = FLIGHT_QUEUED;
+                            }
+                            heldForGas = true;
+                            break;
+                        }
                         flight.error = exception;
                         flight.state = FLIGHT_FAILED;
                         seat.pipeFail = true;
@@ -2363,7 +2381,7 @@ final class WordChain implements Listener {
                 }
             } finally {
                 seat.sending.set(false);
-                if (!seat.sendQueue.isEmpty()) {
+                if (!heldForGas && !seat.sendQueue.isEmpty()) {
                     pumpSends(id, profile, seat);
                 }
                 plugin.getServer().getScheduler().runTask(plugin, () -> settle(id));
@@ -2412,7 +2430,53 @@ final class WordChain implements Listener {
                 return;
             }
             if (!seat.pipeFail) {
-                return;
+                Flight front = seat.pipe.peekFirst();
+                if (front != null && front.state == FLIGHT_QUEUED) {
+                    Profile profile = plugin.profiles().get(id);
+                    if (noGas(front.error) && (profile == null || !plugin.wallets().canReserve(profile))) {
+                        boolean others = false;
+                        for (Flight flight : seat.pipe) {
+                            if (flight != front && (flight.state == FLIGHT_SENT || flight.state == FLIGHT_OK)) {
+                                others = true;
+                                break;
+                            }
+                        }
+                        if (!others) {
+                            front.state = FLIGHT_FAILED;
+                            seat.pipeFail = true;
+                            for (Flight flight : seat.pipe) {
+                                if (flight != front && flight.state == FLIGHT_QUEUED) {
+                                    flight.state = FLIGHT_FAILED;
+                                    if (flight.error == null) {
+                                        flight.error = front.error;
+                                    }
+                                }
+                            }
+                        } else {
+                            Player player = plugin.getServer().getPlayer(id);
+                            if (player != null && !plugin.hold().offchain(player)) {
+                                String message = "Not enough STT for gas, use /deposit. Your items are safe; waiting for earlier signatures to land or for /deposit.";
+                                if (!message.equals(seat.bagFailTold)) {
+                                    seat.bagFailTold = message;
+                                    tell(player, message, NamedTextColor.RED);
+                                }
+                            }
+                            return;
+                        }
+                    } else if (profile != null) {
+                        for (Flight flight : seat.pipe) {
+                            if (flight.state == FLIGHT_QUEUED && !seat.sendQueue.contains(flight)) {
+                                seat.sendQueue.add(flight);
+                            }
+                        }
+                        pumpSends(id, profile, seat);
+                        return;
+                    } else {
+                        return;
+                    }
+                } else {
+                    return;
+                }
             }
         }
         for (Flight flight : seat.pipe) {

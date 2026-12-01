@@ -90,7 +90,39 @@ final class WalletService {
     private record BalanceSnap(BigInteger wei, long at) {
     }
 
-    private record GasSnap(BigInteger gas, long at) {
+    private record GasSnap(BigInteger gas, long at, BigInteger used) {
+    }
+
+    /** An accepted but unconfirmed player tx, so a vanished hash can be rebroadcast and reserved gas can be counted. */
+    private static final class OpenTx {
+        final String hash;
+        final String raw;
+        final String from;
+        final String to;
+        final String data;
+        final BigInteger nonce;
+        final BigInteger gasLimit;
+        final BigInteger maxFee;
+        final BigInteger value;
+        final String gasKey;
+
+        OpenTx(String hash, String raw, String from, String to, String data, BigInteger nonce,
+               BigInteger gasLimit, BigInteger maxFee, BigInteger value, String gasKey) {
+            this.hash = hash;
+            this.raw = raw;
+            this.from = from == null ? "" : from.toLowerCase(Locale.ROOT);
+            this.to = to;
+            this.data = data;
+            this.nonce = nonce;
+            this.gasLimit = gasLimit;
+            this.maxFee = maxFee;
+            this.value = value == null ? BigInteger.ZERO : value;
+            this.gasKey = gasKey;
+        }
+
+        BigInteger fee() {
+            return gasLimit.multiply(maxFee).add(value);
+        }
     }
 
     /** Sponsored (Booster) STT sitting in a purse. It pays gas freely and can never be withdrawn or spent as value. */
@@ -100,6 +132,13 @@ final class WalletService {
     private final Map<String, Object> topUpLocks = new ConcurrentHashMap<>();
     /** Raw signed payloads for in-flight hashes, so a dropped mempool view can be rebroadcast unchanged. */
     private final Map<String, String> rawByHash = new ConcurrentHashMap<>();
+    /** In-flight player txs (bag, skill, and other purse writes), keyed by hash. */
+    private final Map<String, OpenTx> openByHash = new ConcurrentHashMap<>();
+    /** Last confirmed gasUsed for a gas cache key (not TTL-limited), so estimates cannot stay 10x too high. */
+    private final Map<String, BigInteger> lastGasUsed = new ConcurrentHashMap<>();
+    /** Last confirmed gasUsed for from|to, used to clamp a first estimate of a new calldata shape. */
+    private final Map<String, BigInteger> lastGasUsedByContract = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastGapCheck = new ConcurrentHashMap<>();
     private final Map<String, ReceiptWatch> receiptWatches = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicBoolean receiptPump = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile BukkitTask receiptPumpTask;
@@ -274,6 +313,8 @@ final class WalletService {
         }
         receiptWatches.clear();
         rawByHash.clear();
+        openByHash.clear();
+        lastGapCheck.clear();
         saveSponsorLocked();
         web3.shutdown();
     }
@@ -783,16 +824,17 @@ final class WalletService {
                 castGas.put(fromKey, padded);
                 gas = padded;
             } else {
+                gas = boundGas(from, to, gas, gasKey);
                 rememberGas(gasKey, gas);
             }
+        } else if (!cast) {
+            gas = boundGas(from, to, gas, gasKey);
         }
         BigInteger fee = gas.multiply(maxFee);
         BigInteger balance = readBalanceFast(from, fee);
         noteFee(fee);
         balance = sponsored(profile, from, balance, fee, fee);
-        if (balance.compareTo(fee) < 0) {
-            throw new IllegalStateException("Purse has " + format(balance) + " STT. This signature can cost up to " + format(fee) + " STT.");
-        }
+        requireReserved(from, balance, fee, BigInteger.ZERO);
         Lane lane = lanes.computeIfAbsent(fromKey, ignored -> new Lane());
         String hash;
         synchronized (lane.lock) {
@@ -830,12 +872,11 @@ final class WalletService {
                 balanceFast.remove(fromKey);
                 throw new IllegalStateException(trim(reason));
             }
+            BigInteger sentNonce = lane.next;
             lane.next = lane.next.add(BigInteger.ONE);
             lane.syncAt = System.currentTimeMillis();
             hash = sent.getTransactionHash();
-            if (hash != null && !hash.isBlank()) {
-                rawByHash.put(hash, Numeric.toHexString(signed));
-            }
+            recordOpen(hash, Numeric.toHexString(signed), from, to, data, sentNonce, gas, maxFee, BigInteger.ZERO, gasKey);
         }
         EventTally.tx(profile, to, null);
         plugin.getLogger().info("Live sent " + hash + " " + from + " " + to);
@@ -933,6 +974,58 @@ final class WalletService {
         }
     }
 
+    /**
+     * If a lower nonce than this stuck tx is missing from the node, rebroadcast the stored raw for that nonce.
+     * Never signs a different layout into a nonce that might still land.
+     */
+    private void healNonceGap(OpenTx stuck) {
+        if (stuck == null || stuck.from == null || stuck.nonce == null) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        Long last = lastGapCheck.get(stuck.from);
+        if (last != null && now - last < REBROADCAST_MS) {
+            return;
+        }
+        lastGapCheck.put(stuck.from, now);
+        try {
+            BigInteger pending = web3.ethGetTransactionCount(stuck.from, DefaultBlockParameterName.PENDING).send().getTransactionCount();
+            BigInteger latest = web3.ethGetTransactionCount(stuck.from, DefaultBlockParameterName.LATEST).send().getTransactionCount();
+            BigInteger gap = pending.min(latest);
+            if (stuck.nonce.compareTo(gap) <= 0) {
+                return;
+            }
+            OpenTx hole = null;
+            for (OpenTx tx : openByHash.values()) {
+                if (!stuck.from.equals(tx.from) || tx.nonce == null) {
+                    continue;
+                }
+                if (tx.nonce.compareTo(gap) == 0) {
+                    hole = tx;
+                    break;
+                }
+            }
+            if (hole == null) {
+                plugin.getLogger().warning("Nonce gap at " + gap + " for purse " + stuck.from
+                        + " (later tx " + stuck.hash + " is nonce " + stuck.nonce
+                        + "); no stored raw for the missing nonce, not signing a replacement. Later txs wait.");
+                return;
+            }
+            if (hole.raw != null && !hole.raw.isBlank()) {
+                plugin.getLogger().warning("Nonce gap at " + gap + " for purse " + stuck.from
+                        + "; rebroadcasting the stored raw for " + hole.hash + ".");
+                rebroadcast(hole.hash);
+                return;
+            }
+            if (pending.equals(latest) && pending.equals(hole.nonce) && hole.data != null && hole.to != null) {
+                plugin.getLogger().warning("Nonce gap at " + gap + " for purse " + stuck.from
+                        + "; no raw stored, not inventing a different write. Later txs wait.");
+            }
+        } catch (Exception exception) {
+            plugin.getLogger().warning("Nonce gap check failed for " + stuck.from + ": " + exception.getMessage());
+        }
+    }
+
     private ReceiptWatch watchReceipt(String hash) {
         if (hash == null || hash.isBlank()) {
             ReceiptWatch missing = new ReceiptWatch();
@@ -974,11 +1067,19 @@ final class WalletService {
                 if (found.isPresent()) {
                     TransactionReceipt receipt = found.get();
                     receiptWatches.remove(hash, watch);
-                    rawByHash.remove(hash);
+                    OpenTx open = openByHash.get(hash);
+                    forgetOpen(hash);
                     if (!receipt.isStatusOK()) {
-                        gasCache.clear();
+                        if (open != null) {
+                            dropGasFor(open.from);
+                        } else {
+                            gasCache.clear();
+                        }
                         watch.future.completeExceptionally(new IllegalStateException("Shannon reverted the signature."));
                     } else {
+                        if (receipt.getGasUsed() != null) {
+                            noteGasUsed(open, receipt.getGasUsed());
+                        }
                         watch.future.complete(receipt);
                     }
                     continue;
@@ -996,6 +1097,7 @@ final class WalletService {
                 if (!known && now - watch.start >= REBROADCAST_MS && now - watch.lastBroadcast >= REBROADCAST_MS) {
                     watch.lastBroadcast = now;
                     rebroadcast(hash);
+                    healNonceGap(openByHash.get(hash));
                 }
             }
         }
@@ -1101,11 +1203,19 @@ final class WalletService {
     }
 
     private BigInteger cachedGas(String key) {
-        GasSnap snap = gasCache.get(key);
-        if (snap == null || System.currentTimeMillis() - snap.at > GAS_TTL_MS) {
+        if (key == null) {
             return null;
         }
-        return snap.gas;
+        GasSnap snap = gasCache.get(key);
+        if (snap != null && System.currentTimeMillis() - snap.at <= GAS_TTL_MS && snap.gas() != null) {
+            return snap.gas();
+        }
+        BigInteger used = lastGasUsed.get(key);
+        if (used != null && used.signum() > 0) {
+            BigInteger limit = used.multiply(BigInteger.TWO);
+            return limit.compareTo(GAS_CAP) > 0 ? GAS_CAP : limit;
+        }
+        return null;
     }
 
     /**
@@ -1120,7 +1230,144 @@ final class WalletService {
         if (gasCache.size() > 4000) {
             gasCache.clear();
         }
-        gasCache.put(key, new GasSnap(limit, System.currentTimeMillis()));
+        BigInteger used = lastGasUsed.get(key);
+        GasSnap prev = gasCache.get(key);
+        if (used == null && prev != null) {
+            used = prev.used();
+        }
+        gasCache.put(key, new GasSnap(limit, System.currentTimeMillis(), used));
+    }
+
+    /**
+     * Shannon's eth_estimateGas for SkyWord.write has been ~1.14M when the write uses ~92k.
+     * Prefer 2x the last confirmed gasUsed for that shape (or that purse+contract) when the estimate is far above it.
+     */
+    private BigInteger boundGas(String from, String to, BigInteger estimated, String gasKey) {
+        if (estimated == null || estimated.signum() <= 0) {
+            return estimated;
+        }
+        BigInteger used = gasKey == null ? null : lastGasUsed.get(gasKey);
+        if (used == null && from != null && to != null) {
+            used = lastGasUsedByContract.get(from.toLowerCase(Locale.ROOT) + "|" + to.toLowerCase(Locale.ROOT));
+        }
+        if (used == null || used.signum() <= 0) {
+            return estimated;
+        }
+        BigInteger ceiling = used.multiply(BigInteger.valueOf(4));
+        if (estimated.compareTo(ceiling) <= 0) {
+            return estimated;
+        }
+        BigInteger limited = used.multiply(BigInteger.TWO);
+        if (limited.compareTo(GAS_CAP) > 0) {
+            limited = GAS_CAP;
+        }
+        plugin.getLogger().warning("Shannon gas estimate " + estimated + " is far above last used " + used
+                + "; signing with limit " + limited + ".");
+        return limited;
+    }
+
+    private void noteGasUsed(OpenTx open, BigInteger used) {
+        if (open == null || used == null || used.signum() <= 0) {
+            return;
+        }
+        if (open.gasKey != null) {
+            lastGasUsed.put(open.gasKey, used);
+            BigInteger limit = used.multiply(BigInteger.TWO);
+            if (limit.compareTo(GAS_CAP) > 0) {
+                limit = GAS_CAP;
+            }
+            gasCache.put(open.gasKey, new GasSnap(limit, System.currentTimeMillis(), used));
+        }
+        if (open.from != null && open.to != null) {
+            lastGasUsedByContract.put(open.from + "|" + open.to.toLowerCase(Locale.ROOT), used);
+        }
+    }
+
+    private void recordOpen(String hash, String raw, String from, String to, String data, BigInteger nonce,
+                            BigInteger gasLimit, BigInteger maxFee, BigInteger value, String gasKey) {
+        if (hash == null || hash.isBlank() || from == null || nonce == null || gasLimit == null || maxFee == null) {
+            return;
+        }
+        if (raw != null && !raw.isBlank()) {
+            rawByHash.put(hash, raw);
+        }
+        openByHash.put(hash, new OpenTx(hash, raw, from, to, data, nonce, gasLimit, maxFee, value, gasKey));
+    }
+
+    private void forgetOpen(String hash) {
+        if (hash == null) {
+            return;
+        }
+        openByHash.remove(hash);
+        rawByHash.remove(hash);
+    }
+
+    private BigInteger reservedFee(String from) {
+        if (from == null || from.isBlank()) {
+            return BigInteger.ZERO;
+        }
+        String key = from.toLowerCase(Locale.ROOT);
+        BigInteger sum = BigInteger.ZERO;
+        for (OpenTx tx : openByHash.values()) {
+            if (key.equals(tx.from)) {
+                sum = sum.add(tx.fee());
+            }
+        }
+        return sum;
+    }
+
+    private void requireReserved(String from, BigInteger balance, BigInteger fee, BigInteger value) {
+        BigInteger need = fee.add(value == null ? BigInteger.ZERO : value);
+        BigInteger reserved = reservedFee(from);
+        if (balance.compareTo(reserved.add(need)) < 0) {
+            throw new IllegalStateException("Purse has " + format(balance) + " STT."
+                    + (reserved.signum() > 0 ? " " + format(reserved) + " STT is already reserved for in-flight signatures." : "")
+                    + " This signature can cost up to " + format(need) + " STT.");
+        }
+    }
+
+    /** Main-thread safe: true when the cached purse balance can reserve one more typical bag-write fee. */
+    boolean canReserve(Profile profile) {
+        if (profile == null || profile.wallet == null || profile.wallet.isBlank()) {
+            return false;
+        }
+        String from = profile.wallet;
+        BigInteger extra = typicalBagFee(from);
+        BigInteger reserved = reservedFee(from);
+        BigInteger bal = cachedBalance(from);
+        if (bal == null) {
+            BalanceSnap snap = balanceFast.get(from.toLowerCase(Locale.ROOT));
+            bal = snap == null ? null : snap.wei;
+        }
+        if (bal == null) {
+            // No cached purse read yet: do not queue more writes on a guess. The first send path reads a live balance.
+            return false;
+        }
+        return bal.compareTo(reserved.add(extra)) >= 0;
+    }
+
+    /** Gas cap x max fee for a typical SkyWord write from this purse (learned from receipts when possible). */
+    BigInteger typicalBagFee(String from) {
+        BigInteger maxFee = maxFee();
+        if (from == null) {
+            return BigInteger.valueOf(1_200_000L).multiply(maxFee);
+        }
+        String prefix = from.toLowerCase(Locale.ROOT) + "|" + (wordContract() == null ? "" : wordContract().toLowerCase(Locale.ROOT)) + "|";
+        BigInteger used = lastGasUsedByContract.get(from.toLowerCase(Locale.ROOT) + "|" + (wordContract() == null ? "" : wordContract().toLowerCase(Locale.ROOT)));
+        if (used != null && used.signum() > 0) {
+            return used.multiply(BigInteger.TWO).multiply(maxFee);
+        }
+        BigInteger cached = null;
+        for (Map.Entry<String, GasSnap> e : gasCache.entrySet()) {
+            if (e.getKey().startsWith(prefix) && e.getValue() != null && e.getValue().gas() != null) {
+                cached = e.getValue().gas();
+                break;
+            }
+        }
+        if (cached != null && cached.signum() > 0) {
+            return boundGas(from, wordContract(), cached, null).multiply(maxFee);
+        }
+        return BigInteger.valueOf(1_200_000L).multiply(maxFee);
     }
 
     /** Forget every cached gas limit (a write reverted: the next one of each shape is estimated again). */
@@ -1135,6 +1382,8 @@ final class WalletService {
         }
         String prefix = from.toLowerCase(java.util.Locale.ROOT) + "|";
         gasCache.keySet().removeIf(key -> key.startsWith(prefix));
+        lastGasUsed.keySet().removeIf(key -> key.startsWith(prefix));
+        lastGasUsedByContract.keySet().removeIf(key -> key.startsWith(prefix));
     }
 
     /** Purse balance from the last read (at most BALANCE_TTL_MS old) when it covers twice the fee; a fresh read otherwise. */
@@ -1688,15 +1937,16 @@ final class WalletService {
             if (gas.compareTo(REALM_GAS_CAP) > 0) {
                 gas = REALM_GAS_CAP;
             }
+            gas = boundGas(from, to, gas, gasKey);
             rememberGas(gasKey, gas);
+        } else {
+            gas = boundGas(from, to, gas, gasKey);
         }
         BigInteger need = value.add(gas.multiply(maxFee));
         BigInteger balance = value.signum() > 0 ? readBalance(from) : readBalanceFast(from, need);
         noteFee(gas.multiply(maxFee));
         balance = sponsored(profile, from, balance, need, gas.multiply(maxFee));
-        if (balance.compareTo(need) < 0) {
-            throw new IllegalStateException("Purse has " + format(balance) + " STT, this needs up to " + format(need) + " STT. /deposit shows your purse.");
-        }
+        requireReserved(from, balance, gas.multiply(maxFee), value);
         if (value.signum() > 0) {
             BigInteger locked = lockedSponsored(from, balance);
             if (locked.signum() > 0 && balance.subtract(need).compareTo(locked) < 0) {
@@ -1726,9 +1976,11 @@ final class WalletService {
                 }
                 throw new IllegalStateException(trim(reason));
             }
+            BigInteger sentNonce = lane.next;
             lane.next = lane.next.add(BigInteger.ONE);
             lane.syncAt = System.currentTimeMillis();
             hash = sent.getTransactionHash();
+            recordOpen(hash, Numeric.toHexString(signed), from, to, data, sentNonce, gas, maxFee, value, gasKey);
         }
         EventTally.tx(profile, to, null);
         plugin.getLogger().info("Realm sent " + hash + " " + function.getName() + " from " + from);
