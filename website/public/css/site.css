@@ -1124,36 +1124,35 @@ html.is-grabbed, html.is-grabbed body { overflow: hidden; }
   inset: 0;
   z-index: 30;
   display: none;
-  place-items: start center;
-  padding: 12px;
-  overflow: auto;
+  place-items: center;
+  padding: 16px;
+  overflow: hidden;
   background: rgba(7, 9, 8, 0.92);
   backdrop-filter: blur(4px);
 }
 .stage-faucet[hidden] { display: none !important; }
 .stage-faucet.is-on:not([hidden]) { display: grid; }
 .stage-faucet-box {
-  width: min(560px, 100%);
-  padding: 18px 20px;
+  width: min(420px, 100%);
+  padding: 14px 16px;
   background: linear-gradient(#1a1a1a, #0e0e0e);
   border: 1px solid #353a34;
   box-shadow: 0 18px 42px rgba(0, 0, 0, 0.65);
 }
-.stage-faucet-box h3 { margin: 0 0 8px; font-family: var(--pixel); font-weight: 400; font-size: 20px; color: #fff; }
-.stage-faucet-box p { margin: 0 0 10px; color: var(--muted); font-size: 14px; line-height: 1.5; }
+.stage-faucet-box h3 { margin: 0 0 6px; font-family: var(--pixel); font-weight: 400; font-size: 16px; color: #fff; }
+.stage-faucet-box p { margin: 0 0 8px; color: var(--muted); font-size: 13px; line-height: 1.4; }
 .stage-faucet-box p b { color: #fff; font-weight: 600; }
-.stage-faucet-addr { display: flex; gap: 8px; align-items: center; margin: 0 0 8px; }
+.stage-faucet-addr { display: flex; gap: 8px; align-items: center; margin: 0 0 6px; }
 .stage-faucet-addr code {
   flex: 1;
   min-width: 0;
-  padding: 8px 10px;
+  padding: 6px 8px;
   overflow-wrap: anywhere;
-  font-size: 12px;
+  font-size: 11px;
   color: #fff;
   background: #0a0c0a;
   border: 1px solid #353a34;
   user-select: all;
 }
 .stage-faucet-note { font-size: 12px !important; min-height: 1.2em; }
-.stage-frame .stage-faucet-frame { position: static; display: block; inset: auto; width: 100%; height: 440px; margin: 0 0 10px; border: 1px solid #353a34; background: #fff; }
-.stage-faucet-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 10px; }
+.stage-faucet-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 8px; }
