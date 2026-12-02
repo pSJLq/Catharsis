@@ -264,6 +264,7 @@
   // ---- Faucet window (Booster holders): the game sends the purse address in a short chat line; the page opens the
   // official Somnia faucet and the player presses Send 1 STT themselves. Nothing is submitted from here.
   var faucetBox = document.querySelector("[data-faucet]");
+  var faucetFrame = document.querySelector("[data-faucet-frame]");
   var faucetAddr = document.querySelector("[data-faucet-addr]");
   var faucetNote = document.querySelector("[data-faucet-note]");
   var faucetCopy = document.querySelector("[data-faucet-copy]");
@@ -284,7 +285,7 @@
   }
 
   function showFaucet(addr) {
-    if (!faucetBox || !faucetAddr || faucetOpen()) return;
+    if (!faucetBox || !faucetFrame || !faucetAddr || faucetOpen()) return;
     if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) return;
     faucetBox.setAttribute("data-addr", addr);
     faucetAddr.textContent = addr;
@@ -300,6 +301,7 @@
       var doc = childDoc();
       if (doc && doc.pointerLockElement && doc.exitPointerLock) doc.exitPointerLock();
     } catch (e) {}
+    faucetFrame.src = "https://explorer.testnet.somnia.network/faucet";
     faucetBox.hidden = false;
     faucetBox.classList.add("is-on");
   }
@@ -308,6 +310,7 @@
     if (!faucetBox) return;
     faucetBox.classList.remove("is-on");
     faucetBox.hidden = true;
+    if (faucetFrame) faucetFrame.src = "about:blank";
     window.setTimeout(grab, 0);
   }
 

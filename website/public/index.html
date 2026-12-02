@@ -85,14 +85,14 @@
             <div class="stage-faucet" data-faucet hidden role="dialog" aria-modal="true" aria-labelledby="faucet-title">
               <div class="stage-faucet-box">
                 <h3 id="faucet-title">Your purse is low on STT</h3>
-                <p>Copy your purse address, then open the official Somnia testnet faucet and press <b>Send 1 STT</b> yourself.</p>
+                <p>Copy your purse address, paste it into the faucet, then press <b>Send 1 STT</b> yourself.</p>
                 <div class="stage-faucet-addr">
                   <code data-faucet-addr></code>
                   <button class="btn" type="button" data-faucet-copy><span data-label>Copy address</span></button>
                 </div>
                 <p class="stage-faucet-note" data-faucet-note></p>
+                <iframe class="stage-faucet-frame" data-faucet-frame title="Official Somnia testnet faucet" referrerpolicy="no-referrer" sandbox="allow-scripts allow-forms allow-same-origin"></iframe>
                 <div class="stage-faucet-actions">
-                  <a class="btn" href="https://explorer.testnet.somnia.network/faucet" target="_blank" rel="noopener noreferrer" data-faucet-tab>Open in a new tab</a>
                   <button class="btn" type="button" data-faucet-close>Close</button>
                 </div>
                 <p class="stage-faucet-note">Closing this is fine: your Booster Cookie still tops up your gas automatically.</p>
