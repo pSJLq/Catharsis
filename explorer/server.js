@@ -720,6 +720,10 @@ const CONTRACTS = [
 const feed = [];
 const feedByHash = new Map();
 const seenLogs = new Set();
+// Per-minute chip: every game-contract tx first seen in the last 60 s, all players.
+// Kept separate from `feed`, which is only the short on-page activity list (trimmed to 240).
+const recentRate = [];
+const recentRateByHash = new Map();
 let headBlock = null;
 let scanFrom = null;
 let scanSpan = 400;
@@ -765,13 +769,46 @@ function touchRow(hash, block) {
     };
     feedByHash.set(key, row);
     feed.unshift(row);
+    rememberRate(key, row.block, row.seenAt);
+    // Trim only the on-page list. The per-minute counter keeps its own window.
     while (feed.length > 240) {
       const dropped = feed.pop();
       feedByHash.delete(dropped.hash);
     }
   }
-  if (block != null) row.block = Number(block);
+  if (block != null) {
+    row.block = Number(block);
+    noteRateBlock(key, block);
+  }
   return row;
+}
+
+function pruneRate() {
+  const cutoff = Date.now() - 120 * 1000;
+  while (recentRate.length && recentRate[0].at < cutoff) {
+    const dropped = recentRate.shift();
+    recentRateByHash.delete(dropped.hash);
+  }
+}
+
+function rememberRate(hash, block, at) {
+  if (!at || !hash) return;
+  const key = String(hash).toLowerCase();
+  const prev = recentRateByHash.get(key);
+  if (prev) {
+    if (block != null) prev.block = Number(block);
+    return;
+  }
+  const row = { at, block: block == null ? null : Number(block), hash: key };
+  recentRate.push(row);
+  recentRateByHash.set(key, row);
+  pruneRate();
+}
+
+function noteRateBlock(hash, block) {
+  if (hash == null || block == null) return;
+  const prev = recentRateByHash.get(String(hash).toLowerCase());
+  if (prev) prev.block = Number(block);
 }
 
 function addBit(row, text) {
@@ -934,12 +971,14 @@ function playerCounts() {
     .map(([address, count]) => ({ address, count, shannon: SHANNON + '/address/' + address }));
 }
 
-// Game transactions first seen in the last 60 s. A row from an old block (a late back-scan) does not count.
+// Game transactions first seen in the last 60 s, every player, every watched game contract.
+// Not limited by the 240-row on-page feed. A row from an old block (a late back-scan) does not count.
 function perMinute() {
+  pruneRate();
   const since = Date.now() - 60 * 1000;
   let n = 0;
-  for (const row of feed) {
-    if (!row.seenAt || row.seenAt < since) continue;
+  for (const row of recentRate) {
+    if (row.at < since) continue;
     if (row.block != null && headBlock != null && headBlock - row.block > 1200) continue;
     n++;
   }
