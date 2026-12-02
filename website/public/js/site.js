@@ -998,6 +998,7 @@
   var msg = form.querySelector("[data-tip-msg]");
   var input = form.querySelector("input");
   var leftEl = arms.querySelector("[data-tip-left]");
+  var more = arms.querySelector("[data-tip-more]");
   var reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   var fine = window.matchMedia && window.matchMedia("(pointer: fine)").matches;
   var saved = null;
@@ -1053,6 +1054,23 @@
     try { localStorage.setItem(KEY, JSON.stringify(saved)); } catch (e) {}
   }
   function left() { return (saved && saved.left) || 0; }
+  function knownHashes() {
+    var list = [];
+    if (!saved) return list;
+    if (saved.hash) list.push(String(saved.hash).toLowerCase());
+    if (saved.hashes) {
+      for (var i = 0; i < saved.hashes.length; i++) {
+        var h = String(saved.hashes[i] || "").toLowerCase();
+        if (h && list.indexOf(h) < 0) list.push(h);
+      }
+    }
+    return list;
+  }
+  function showForm() {
+    form.hidden = false;
+    if (msg) msg.textContent = "";
+    if (input) { input.focus(); }
+  }
   function paintLeft() {
     if (!leftEl) return;
     var n = left();
@@ -1061,8 +1079,8 @@
     for (var i = 0; i < buttons.length; i++) buttons[i].disabled = n <= 0;
   }
   function unlock() {
-    form.hidden = true;
     arms.hidden = false;
+    form.hidden = left() > 0;
     open.textContent = "Throw something";
     open.setAttribute("aria-expanded", "true");
     paintLeft();
@@ -1078,27 +1096,47 @@
       var hide = !arms.hidden;
       arms.hidden = hide;
       open.setAttribute("aria-expanded", String(!hide));
-      if (hide) disarm();
+      if (hide) {
+        form.hidden = true;
+        disarm();
+      } else if (left() <= 0) showForm();
       return;
     }
     form.hidden = !form.hidden;
     open.setAttribute("aria-expanded", String(!form.hidden));
     if (!form.hidden) input.focus();
   });
+  if (more) more.addEventListener("click", function () {
+    if (form.hidden) showForm();
+    else form.hidden = true;
+  });
 
   form.addEventListener("submit", function (event) {
     event.preventDefault();
-    var hash = input.value.trim();
-    var m = hash.match(/0x[0-9a-fA-F]{64}/);
+    var raw = input.value.trim();
+    var m = raw.match(/0x[0-9a-fA-F]{64}/);
     if (!m) { msg.textContent = "Paste the transaction hash: 0x and 64 characters."; return; }
+    var h = m[0].toLowerCase();
+    if (knownHashes().indexOf(h) >= 0) {
+      msg.textContent = "That transfer already unlocked its throws.";
+      return;
+    }
     msg.textContent = "Checking Somnia mainnet...";
     fetch("/api/tip", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hash: m[0] }) })
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
       .then(function (res) {
         if (!res.ok || !res.j.ok) { msg.textContent = (res.j && res.j.error) || "That did not work."; return; }
+        if (knownHashes().indexOf(h) >= 0) {
+          msg.textContent = "That transfer already unlocked its throws.";
+          return;
+        }
         var n = Math.max(1, Math.min(200, Number(res.j.throws) || 1));
-        saved = { hash: m[0].toLowerCase(), token: res.j.token, throws: n, left: n };
+        var hashes = knownHashes();
+        hashes.push(h);
+        var remain = Math.min(200, ((saved && saved.left) || 0) + n);
+        saved = { hash: h, token: res.j.token, throws: n, left: remain, hashes: hashes };
         persist();
+        input.value = "";
         msg.textContent = "";
         unlock();
       })
@@ -1197,6 +1235,7 @@
     saved.left -= 1;
     persist();
     paintLeft();
+    if (saved.left <= 0) showForm();
     return true;
   }
 

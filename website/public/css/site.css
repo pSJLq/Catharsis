@@ -1214,6 +1214,20 @@ html.is-grabbed, html.is-grabbed body { overflow: hidden; }
 .tip-arms button[data-throw="tomato"] img { width: 24px; }
 .tip-arms button:disabled { opacity: 0.35; cursor: default; }
 .tip-left { color: #7a7a7a; font-size: 12px; }
+.tip-arms button.tip-more {
+  display: inline;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #7a7a7a;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.tip-arms button.tip-more:hover, .tip-arms button.tip-more:focus-visible { color: #cfcfcf; border: 0; }
 .tip-target {
   position: relative;
   display: inline-block;
