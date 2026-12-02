@@ -50,6 +50,9 @@ commands:
   exportkey:
     description: Get the private key of your game wallet (needs your password; every later write is server-signed)
     usage: /exportkey confirm <password>
+  destroy:
+    description: Destroy the unique item in your hand for good (asks to confirm)
+    usage: /destroy
   deposit-nft:
     description: Bring a Voidstep Blade back from your game wallet into the game
     usage: /deposit-nft <serial> | /deposit-nft gear <serial>

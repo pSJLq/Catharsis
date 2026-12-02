@@ -70,6 +70,13 @@ final class SkyCommands implements CommandExecutor, TabCompleter {
             }
             return withdraw(player, profile, args);
         }
+        if (name.equals("destroy")) {
+            if (!plugin.wordMode() || plugin.words() == null) {
+                player.sendMessage(Component.text("Destroying items is SOON on this server.", NamedTextColor.YELLOW));
+                return true;
+            }
+            return plugin.words().destroyHeld(player);
+        }
         if (name.equals("deposit-nft")) {
             return depositNft(player, args);
         }

@@ -187,9 +187,9 @@ final class WordChain implements Listener {
     }
 
     /**
-     * Unique items (SkyGear tokens) a player dropped. SkyWord3 cannot burn a SkyGear token, so a dropped one stays
-     * owned and locked on chain and the login orphan scan used to put it back. A drop is final: once the bag write
-     * without it lands, its serial is listed here (words/dropped-gear.yml, per purse) and login never restores it.
+     * Unique items (SkyGear tokens) that an earlier build only hid after a drop (words/dropped-gear.yml, per purse).
+     * They are still owned on chain, so login puts them back now and tells the player once, so they can be destroyed
+     * for real (drop + confirm sends them to the dead address). Entries leave the list when they are restored.
      */
     private final Map<String, Set<Long>> droppedGear = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -233,17 +233,137 @@ final class WordChain implements Listener {
         }
     }
 
-    private void markDropped(String wallet, long serial) {
-        if (wallet == null || wallet.isBlank() || serial <= 0) {
-            return;
+    /** Serials from the old hidden list that came back in this login; they leave the list. */
+    private List<Long> takeHidden(String wallet, List<BigInteger> orphans) {
+        Set<Long> set = wallet == null ? null : droppedGear.get(wallet.toLowerCase(java.util.Locale.ROOT));
+        List<Long> back = new ArrayList<>();
+        if (set == null || set.isEmpty() || orphans == null) {
+            return back;
         }
-        droppedGear.computeIfAbsent(wallet.toLowerCase(java.util.Locale.ROOT), ignored -> java.util.concurrent.ConcurrentHashMap.newKeySet()).add(serial);
-        saveDropped();
+        for (BigInteger word : orphans) {
+            if (isGear(word) && set.remove(serial(word))) {
+                back.add(serial(word));
+            }
+        }
+        if (!back.isEmpty()) {
+            saveDropped();
+        }
+        return back;
     }
 
-    private boolean wasDropped(String wallet, long serial) {
-        Set<Long> set = wallet == null ? null : droppedGear.get(wallet.toLowerCase(java.util.Locale.ROOT));
-        return set != null && set.contains(serial);
+    static final String DEAD = "0x000000000000000000000000000000000000dEaD";
+
+    /** Confirm window for destroying a unique item in bag slot {@code slot}. Nothing happens until Destroy is clicked. */
+    void confirmDestroy(Player player, int slot, ItemStack item) {
+        Long blade = swordSerial(item);
+        Long gear = gearSerial(item);
+        if ((blade == null && gear == null) || slot < 0 || slot >= BAG || slot == STAR) {
+            return;
+        }
+        String name = item.hasItemMeta() && item.getItemMeta().hasDisplayName()
+                ? net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(item.getItemMeta().displayName())
+                : "This item";
+        long serial = blade != null ? blade : gear;
+        Market.View view = new Market.View(27, "Destroy " + name + "?");
+        ItemStack pane = Market.icon(Material.BLACK_STAINED_GLASS_PANE, " ", NamedTextColor.GRAY, List.of());
+        for (int i = 0; i < 27; i++) {
+            view.set(i, pane, null);
+        }
+        view.set(13, item.clone(), null);
+        view.set(11, Market.icon(Material.RED_CONCRETE, "Destroy forever", NamedTextColor.RED, List.of(
+                name + " #" + serial + " leaves your inventory", "and is sent to the dead address", "0x...dEaD on Somnia. Nobody owns that address.",
+                "-There is no way back.", "~Costs a little gas from your purse.", "!Click to destroy")), click -> {
+            player.closeInventory();
+            destroyItem(player, slot, serial, blade != null, name);
+        });
+        view.set(15, Market.icon(Material.LIME_CONCRETE, "Keep it", NamedTextColor.GREEN, List.of("Nothing changes.")), click -> player.closeInventory());
+        player.openInventory(view.getInventory());
+    }
+
+    /**
+     * Destroys a unique item for good: SkyWord3.withdrawNft (Voidstep Blade, Aotv2) or SkyWord3.withdrawGear (SkyGear2)
+     * moves it out of the bag, unlocks it and transfers it to 0x...dEaD, where no key can ever move it again. Neither
+     * Aotv2 nor SkyWord3 has a burn, so this is the burn the live contracts support. Server-attested like /withdraw.
+     */
+    boolean destroyItem(Player player, int slot, long serial, boolean blade, String name) {
+        Seat seat = seats.get(player.getUniqueId());
+        if (plugin.hold().offchain(player) || seat == null || !seat.loaded) {
+            tell(player, "The chain inventory is still loading.", NamedTextColor.RED);
+            return false;
+        }
+        if (busy(player)) {
+            tell(player, "A signature is already in flight. Try again in a moment.", NamedTextColor.YELLOW);
+            return false;
+        }
+        ItemStack live = player.getInventory().getItem(slot);
+        Long liveSerial = blade ? swordSerial(live) : gearSerial(live);
+        BigInteger word = seat.words[slot];
+        boolean signed = blade ? isAotv(word) && serial(word) == serial : isGear(word) && serial(word) == serial;
+        if (liveSerial == null || liveSerial != serial || !signed) {
+            tell(player, "That item moved or is not signed into its slot yet. Try again in a moment.", NamedTextColor.RED);
+            return false;
+        }
+        Profile profile = plugin.profiles().get(player.getUniqueId());
+        if (plugin.wallets().shortOnGas(profile)) {
+            tellGas(player);
+            return false;
+        }
+        seat.bagBusy = true;
+        tell(player, "Destroying " + name + " #" + serial + " on Somnia.", NamedTextColor.GRAY);
+        UUID id = player.getUniqueId();
+        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+            Exception failure = null;
+            TransactionReceipt receipt = null;
+            try {
+                receipt = blade ? plugin.wallets().withdrawNft(profile, slot, DEAD) : plugin.wallets().withdrawGear(profile, slot, DEAD);
+            } catch (Exception exception) {
+                failure = exception;
+            }
+            Exception error = failure;
+            String hash = receipt == null ? null : receipt.getTransactionHash();
+            plugin.getServer().getScheduler().runTask(plugin, () -> {
+                Seat now = seats.get(id);
+                if (now == null) {
+                    return;
+                }
+                now.bagBusy = false;
+                Player online = plugin.getServer().getPlayer(id);
+                if (error != null) {
+                    if (online != null) {
+                        tell(online, noGas(error) ? "Not enough STT for gas, use /deposit." : "Not destroyed, you still have it: " + blame(error), NamedTextColor.RED);
+                    }
+                    return;
+                }
+                now.words[slot] = ZERO;
+                plugin.getLogger().info("Destroyed " + (blade ? "Voidstep Blade" : "SkyGear") + " #" + serial + " of " + profile.wallet + " (sent to the dead address) " + hash);
+                if (online != null) {
+                    ItemStack held = online.getInventory().getItem(slot);
+                    Long still = blade ? swordSerial(held) : gearSerial(held);
+                    if (still != null && still == serial) {
+                        online.getInventory().setItem(slot, null);
+                    } else {
+                        paint(online, now.words);
+                    }
+                    online.sendMessage(plugin.realm().txLine(name + " #" + serial + " is destroyed for good.", hash));
+                }
+                if (online != null && (now.again || now.trustLocal || !now.breaks.isEmpty() || now.trusted != null)) {
+                    schedule(online);
+                }
+            });
+        });
+        return true;
+    }
+
+    /** /destroy: the unique item in hand, same confirm as dropping it. */
+    boolean destroyHeld(Player player) {
+        int slot = player.getInventory().getHeldItemSlot();
+        ItemStack held = player.getInventory().getItem(slot);
+        if (swordSerial(held) == null && gearSerial(held) == null) {
+            tell(player, "Hold the unique item you want to destroy (a blade, tool, weapon or armor piece).", NamedTextColor.RED);
+            return true;
+        }
+        confirmDestroy(player, slot, held.clone());
+        return true;
     }
 
     void start() {
@@ -320,7 +440,7 @@ final class WordChain implements Listener {
                 }
                 if (plugin.wallets().nftBalance(gear, wallet) > placed.size()) {
                     for (long serial : plugin.wallets().lockedSerials(gear, wallet, ORPHAN_SCAN)) {
-                        if (placed.contains(serial) || wasDropped(wallet, serial)) {
+                        if (placed.contains(serial)) {
                             continue;
                         }
                         int item = plugin.wallets().gearItem(serial);
@@ -721,14 +841,25 @@ final class WordChain implements Listener {
         // last signed bag, which still has it: no loss, no copy.
         int slot = clicked ? click[0] : player.getInventory().getHeldItemSlot();
         boolean cursor = clicked && click[0] < 0;
-        if (swordSerial(dropped) != null) {
+        if (swordSerial(dropped) != null || gearSerial(dropped) != null) {
+            // Unique items (Voidstep Blade, SkyGear) are NFTs: dropping one asks to destroy it for good on Somnia.
             swallow(event);
             putBack(player, slot, cursor, dropped);
-            if (seat.swordTold + 60 < tick) {
-                seat.swordTold = tick;
-                tell(player, "The sword stays in the bag.", NamedTextColor.YELLOW);
-            }
             noteLocal(player);
+            if (cursor) {
+                if (seat.swordTold + 60 < tick) {
+                    seat.swordTold = tick;
+                    tell(player, "Put it in a slot, then press Q on it to destroy it for good.", NamedTextColor.YELLOW);
+                }
+                return;
+            }
+            int at = slot;
+            ItemStack shown = dropped.clone();
+            plugin.getServer().getScheduler().runTask(plugin, () -> {
+                if (player.isOnline()) {
+                    confirmDestroy(player, at, shown);
+                }
+            });
             return;
         }
         if (plugin.wallets().shortOnGas(plugin.profiles().get(player.getUniqueId()))) {
@@ -741,27 +872,6 @@ final class WordChain implements Listener {
             return;
         }
         swallow(event);
-        Long gear = gearSerial(dropped);
-        if (gear != null) {
-            // A unique item is destroyed for good: once the bag write without it lands, login stops restoring it.
-            Profile owner = plugin.profiles().get(player.getUniqueId());
-            String wallet = owner == null ? null : owner.wallet;
-            long serial = gear;
-            String name = dropped.hasItemMeta() && dropped.getItemMeta().hasDisplayName()
-                    ? net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(dropped.getItemMeta().displayName())
-                    : "That item";
-            UUID id = player.getUniqueId();
-            commitLocal(player, ok -> {
-                Player online = plugin.getServer().getPlayer(id);
-                if (ok) {
-                    markDropped(wallet, serial);
-                    if (online != null) {
-                        tell(online, name + " was dropped and is gone.", NamedTextColor.GRAY);
-                    }
-                }
-            });
-            return;
-        }
         trust(player);
         schedule(player);
     }
@@ -3171,6 +3281,7 @@ final class WordChain implements Listener {
         }
         BigInteger[] sane = sanitize(player, seat.words);
         int restored = 0;
+        List<BigInteger> restoredWords = new ArrayList<>();
         if (orphans != null && !orphans.isEmpty() && !pendingWorld && !seat.bagBusy) {
             // One write moves at most 8 slots; anything left comes back on the next login.
             int room = 8 - dirty(seat.words, sane).size();
@@ -3192,12 +3303,19 @@ final class WordChain implements Listener {
                     break;
                 }
                 sane[slot] = word;
+                restoredWords.add(word);
                 restored++;
             }
             if (restored > 0) {
                 plugin.getLogger().info("Restoring " + restored + " owned NFT(s) for " + player.getName()
                         + " into empty bag slots (owned and locked onchain, missing from the bag).");
                 tell(player, "Restoring " + restored + " item(s) you own onchain into your bag.", NamedTextColor.GREEN);
+                Profile owner = plugin.profiles().get(player.getUniqueId());
+                List<Long> back = takeHidden(owner == null ? null : owner.wallet, restoredWords);
+                if (!back.isEmpty()) {
+                    tell(player, back.size() + " item(s) you dropped earlier were only hidden and are back. "
+                            + "Press Q on one and confirm to destroy it for good.", NamedTextColor.YELLOW);
+                }
             } else if (!orphans.isEmpty()) {
                 tell(player, "Free a bag slot and log in again to get back items you own onchain.", NamedTextColor.YELLOW);
             }
