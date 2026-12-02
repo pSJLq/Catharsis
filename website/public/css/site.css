@@ -1249,6 +1249,7 @@ body.tip-aiming a, body.tip-aiming button, body.tip-aiming input { cursor: point
   filter: drop-shadow(2px 5px 4px rgba(0, 0, 0, 0.55));
   will-change: transform;
 }
+.tip-hand[hidden] { display: none; }
 .tip-hand-tomato { width: 46px; }
 .tip-fly-real { z-index: 130; }
 .tip-stuck-axe {
@@ -1327,6 +1328,37 @@ body.tip-aiming a, body.tip-aiming button, body.tip-aiming input { cursor: point
   .tip-target.is-hit { animation: none; }
   .tip-flash, .tip-shard, .tip-juice { animation: none; opacity: 0; }
 }
+
+/* 3D throw (public/js/tip3d.js): one transparent WebGL canvas over the page, a small reticle, fading marks. */
+.tip3d { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 125; }
+.tip-reticle {
+  position: fixed; left: 0; top: 0; width: 28px; height: 28px; pointer-events: none; z-index: 124;
+  border: 1.5px solid rgba(255, 255, 255, 0.75); border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(0, 0, 0, 0.4);
+  will-change: transform;
+}
+.tip-reticle::before, .tip-reticle::after { content: ""; position: absolute; background: rgba(255, 255, 255, 0.85); }
+.tip-reticle::before { left: 50%; top: -5px; bottom: -5px; width: 1.5px; margin-left: -0.75px; }
+.tip-reticle::after { top: 50%; left: -5px; right: -5px; height: 1.5px; margin-top: -0.75px; }
+.tip-reticle[hidden] { display: none; }
+.tip-dent {
+  fill: rgba(10, 6, 4, 0.55);
+  stroke: rgba(0, 0, 0, 0.6);
+  stroke-width: 1.2;
+}
+.tip-crack-hi { stroke: rgba(255, 255, 255, 0.35); stroke-width: 0.6; filter: none; transform: translate(0.7px, 0.7px); }
+.tip-cracks, .tip-splat-c { transition: opacity 1.4s ease; }
+.tip-cracks.is-fading, .tip-splat-c.is-fading { opacity: 0; }
+.tip-splat-c { position: absolute; width: 74px; height: 74px; margin: -37px 0 0 -37px; pointer-events: none; opacity: 0.92; }
+.tip-quake { animation: tip-quake 0.3s ease-out; }
+@keyframes tip-quake {
+  0% { transform: translate(0, 0); }
+  15% { transform: translate(-3px, 2px); }
+  35% { transform: translate(3px, -1px); }
+  60% { transform: translate(-1.5px, 1px); }
+  100% { transform: none; }
+}
+@media (prefers-reduced-motion: reduce) { .tip-quake { animation: none; } }
 
 /* Where you go: four places on the home page. */
 .places { background: #0a0a0a; }

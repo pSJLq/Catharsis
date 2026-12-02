@@ -1,0 +1,7 @@
+{
+  "name": "catharsis-tip3d",
+  "private": true,
+  "description": "Builds public/js/tip3d.js, the lazy-loaded 3D axe and tomato throw for the donate joke.",
+  "scripts": { "build": "esbuild src/tip3d.js --bundle --minify --format=iife --global-name=CathTip3D --target=es2019 --legal-comments=inline --outfile=../public/js/tip3d.js" },
+  "devDependencies": { "esbuild": "^0.25.0", "three": "^0.170.0" }
+}

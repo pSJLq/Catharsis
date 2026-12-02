@@ -987,8 +987,8 @@
   var face = document.querySelector("[data-tip-face]");
   if (!open || !form || !arms || !target || !face) return;
   var KEY = "catharsis-tip";
-  var AXE_SRC = "/img/tip-axe.png?v=20261202-tip2";
-  var TOM_SRC = "/img/tip-tomato.png?v=20261202-tip2";
+  var AXE_SRC = "/img/tip-axe.png?v=20261202-tip3";
+  var TOM_SRC = "/img/tip-tomato.png?v=20261202-tip3";
   // Blade leads up-right in the PNG; handle sits down-left. Shaft angle is used so the blade points at the face.
   var SHAFT = -46;
   var BLADE_ORIGIN = "90% 28%";
@@ -1005,11 +1005,48 @@
   var flying = false;
   var hand = null;
   var ptr = { x: 0, y: 0 };
+  var t3 = null;
+  var t3State = "idle";
   try { saved = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) { saved = null; }
   if (saved && saved.token && saved.left == null) {
     saved.throws = saved.throws || 1;
     saved.left = saved.throws;
     persist();
+  }
+
+
+  // The 3D throw (WebGL, built from website/tip3d) loads on first use. Without it the flat 2D throw below still works.
+  function load3d(then) {
+    if (t3) { then(); return; }
+    if (t3State === "failed") return;
+    if (t3State === "loading") return;
+    t3State = "loading";
+    var sc = document.createElement("script");
+    sc.src = "/js/tip3d.js?v=20261202-tip3";
+    sc.async = true;
+    sc.onload = function () {
+      try {
+        var lib = window.CathTip3D;
+        t3 = lib && lib.create({
+          face: target,
+          layer: face,
+          faceImg: target.querySelector("img"),
+          reduced: reduced,
+          coarse: !fine
+        });
+      } catch (e) { t3 = null; }
+      t3State = t3 ? "ready" : "failed";
+      if (t3) then();
+    };
+    sc.onerror = function () { t3State = "failed"; };
+    document.head.appendChild(sc);
+  }
+  function sync3d() {
+    if (!t3) return;
+    if (armed) {
+      t3.arm(armed, ptr.x, ptr.y, fine);
+      if (hand) hand.hidden = true;
+    } else t3.disarm();
   }
 
   function persist() {
@@ -1106,8 +1143,9 @@
     var el = ensureHand();
     el.src = kind === "axe" ? AXE_SRC : TOM_SRC;
     el.className = "tip-hand tip-hand-" + kind;
-    el.hidden = !fine;
-    if (fine) placeHand(ptr.x, ptr.y, kind === "axe" ? aimRot(ptr.x, ptr.y) : 0, kind);
+    el.hidden = !fine || !!t3;
+    if (fine && !t3) placeHand(ptr.x, ptr.y, kind === "axe" ? aimRot(ptr.x, ptr.y) : 0, kind);
+    if (t3) sync3d(); else load3d(function () { if (armed) { sync3d(); } });
     var buttons = arms.querySelectorAll("[data-throw]");
     for (var i = 0; i < buttons.length; i++) buttons[i].classList.toggle("is-on", buttons[i].getAttribute("data-throw") === kind);
     if (leftEl) leftEl.textContent = (left() === 1 ? "1 throw left" : left() + " throws left") + (fine ? ". Aim, then click." : ". Then tap the face.");
@@ -1116,6 +1154,7 @@
     armed = null;
     document.body.classList.remove("tip-aiming", "tip-aim-axe", "tip-aim-tomato");
     if (hand) hand.hidden = true;
+    if (t3) t3.disarm();
     var buttons = arms.querySelectorAll("[data-throw]");
     for (var i = 0; i < buttons.length; i++) buttons[i].classList.remove("is-on");
     paintLeft();
@@ -1131,6 +1170,7 @@
   function onMove(event) {
     ptr.x = event.clientX;
     ptr.y = event.clientY;
+    if (t3) { t3.move(ptr.x, ptr.y); return; }
     if (!armed || flying || !fine || (hand && hand.hidden)) return;
     placeHand(ptr.x, ptr.y, armed === "axe" ? aimRot(ptr.x, ptr.y) : 0, armed);
   }
@@ -1306,6 +1346,16 @@
   function startThrow(fromX, fromY, clickX, clickY) {
     if (!armed || flying || left() <= 0) return;
     var kind = armed;
+    if (t3) {
+      if (!consume()) return;
+      flying = true;
+      t3.throwAt(kind, clickX, clickY, function () {
+        flying = false;
+        if (armed) sync3d();
+      });
+      if (left() <= 0) disarm();
+      return;
+    }
     var startX = fromX, startY = fromY;
     if (!fine) {
       var btn = arms.querySelector('[data-throw="' + kind + '"]');
