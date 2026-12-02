@@ -251,6 +251,136 @@
     loadingRefresh.addEventListener("click", function () { window.location.reload(); });
   }
 
+  // ---- Faucet window (Booster holders): the game sends the purse address in a short chat line; the page opens the
+  // official Somnia faucet and the player presses Send 1 STT themselves. Nothing is submitted from here.
+  var faucetBox = document.querySelector("[data-faucet]");
+  var faucetFrame = document.querySelector("[data-faucet-frame]");
+  var faucetAddr = document.querySelector("[data-faucet-addr]");
+  var faucetNote = document.querySelector("[data-faucet-note]");
+  var faucetCopy = document.querySelector("[data-faucet-copy]");
+  var faucetClose = document.querySelector("[data-faucet-close]");
+  var FAUCET_URL = "https://explorer.testnet.somnia.network/faucet";
+  var FAUCET_MARK = "cathfaucet:";
+
+  function faucetOpen() {
+    return !!(faucetBox && !faucetBox.hidden);
+  }
+
+  function faucetSay(text) {
+    if (faucetNote) faucetNote.textContent = text || "";
+  }
+
+  function faucetCopyAddress(addr) {
+    if (!navigator.clipboard || !navigator.clipboard.writeText) return Promise.reject(new Error("no clipboard"));
+    return navigator.clipboard.writeText(addr);
+  }
+
+  function showFaucet(addr) {
+    if (!faucetBox || !faucetFrame || !faucetAddr || faucetOpen()) return;
+    if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) return;
+    faucetBox.setAttribute("data-addr", addr);
+    faucetAddr.textContent = addr;
+    faucetSay("");
+    // The faucet cannot be filled in from a link, so the address is copied (or copy it with the button).
+    faucetCopyAddress(addr).then(function () {
+      faucetSay("Address copied. Paste it into the faucet.");
+    }, function () {
+      faucetSay("Press Copy address, then paste it into the faucet.");
+    });
+    try { if (document.pointerLockElement && document.exitPointerLock) document.exitPointerLock(); } catch (e) {}
+    try {
+      var doc = childDoc();
+      if (doc && doc.pointerLockElement && doc.exitPointerLock) doc.exitPointerLock();
+    } catch (e) {}
+    faucetFrame.src = FAUCET_URL;
+    faucetBox.hidden = false;
+    faucetBox.classList.add("is-on");
+  }
+
+  function hideFaucet() {
+    if (!faucetBox) return;
+    faucetBox.classList.remove("is-on");
+    faucetBox.hidden = true;
+    if (faucetFrame) faucetFrame.src = "about:blank";
+    window.setTimeout(grab, 0);
+  }
+
+  function faucetFromFrame(u8) {
+    var m = FAUCET_MARK;
+    var n = m.length;
+    var last = u8.length - n - 42;
+    for (var i = 0; i <= last; i++) {
+      if (u8[i] !== 99) continue;
+      var j = 1;
+      while (j < n && u8[i + j] === m.charCodeAt(j)) j++;
+      if (j < n) continue;
+      var addr = "";
+      for (var k = 0; k < 42; k++) addr += String.fromCharCode(u8[i + n + k]);
+      return addr;
+    }
+    return "";
+  }
+
+  function onGameSocketMessage(ev) {
+    var d = ev && ev.data;
+    if (!d || typeof d === "string") return;
+    // The game page is another window, so its buffers are not this window's ArrayBuffer/Blob: check by shape.
+    var kind = Object.prototype.toString.call(d);
+    if (kind === "[object ArrayBuffer]") {
+      if (d.byteLength > 2048) return;
+      var found = faucetFromFrame(new Uint8Array(d));
+      if (found) showFaucet(found);
+    } else if (kind === "[object Blob]") {
+      if (d.size > 2048 || typeof d.arrayBuffer !== "function") return;
+      d.arrayBuffer().then(function (buf) {
+        var again = faucetFromFrame(new Uint8Array(buf));
+        if (again) showFaucet(again);
+      }, function () {});
+    }
+  }
+
+  // Listen to the game's own socket (same page origin) without touching what it sends or receives.
+  function hookFaucetSocket() {
+    if (!frame || !faucetBox) return;
+    try {
+      var win = frame.contentWindow;
+      if (!win || !win.location || win.location.pathname.indexOf("/client/") !== 0) return;
+      if (win.__catharsisFaucetHook) return;
+      var Orig = win.WebSocket;
+      if (!Orig) return;
+      var Wrapped = function (url, protocols) {
+        var sock = protocols === undefined ? new Orig(url) : new Orig(url, protocols);
+        try { sock.addEventListener("message", onGameSocketMessage); } catch (e) {}
+        return sock;
+      };
+      Wrapped.prototype = Orig.prototype;
+      Wrapped.CONNECTING = Orig.CONNECTING;
+      Wrapped.OPEN = Orig.OPEN;
+      Wrapped.CLOSING = Orig.CLOSING;
+      Wrapped.CLOSED = Orig.CLOSED;
+      win.WebSocket = Wrapped;
+      win.__catharsisFaucetHook = true;
+    } catch (e) {}
+  }
+
+  if (faucetBox) {
+    if (faucetClose) faucetClose.addEventListener("click", hideFaucet);
+    if (faucetCopy) {
+      faucetCopy.addEventListener("click", function () {
+        var addr = faucetBox.getAttribute("data-addr") || "";
+        faucetCopyAddress(addr).then(function () {
+          faucetSay("Address copied. Paste it into the faucet.");
+        }, function () {
+          faucetSay("Could not copy. Select the address above and copy it.");
+        });
+      });
+    }
+    faucetBox.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") hideFaucet();
+    });
+    window.setInterval(hookFaucetSocket, 100);
+  }
+
   function startGame() {
     if (!stage || !frame) return;
     loadingBegin();
@@ -418,7 +548,7 @@
   }
 
   function playing() {
-    return !!(started && stage && stage.classList.contains("is-live") && (!disconnectBox || disconnectBox.hidden));
+    return !!(started && stage && stage.classList.contains("is-live") && (!disconnectBox || disconnectBox.hidden) && !faucetOpen());
   }
 
   function fromGame(e) {

@@ -76,6 +76,17 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
     private final Map<UUID, BigInteger> sttWei = new ConcurrentHashMap<>();
     private final Set<UUID> titled = ConcurrentHashMap.newKeySet();
     private final Set<UUID> reading = ConcurrentHashMap.newKeySet();
+    /**
+     * Browser faucet window (Booster holders on the web client only). The player's own browser opens the official
+     * Somnia faucet and the player presses Send themselves; the server never calls the faucet. One window per
+     * low-balance episode: an id stays here until its purse is seen at or above the gas reserve again.
+     */
+    private final Set<UUID> faucetEpisode = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> faucetReading = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, BigInteger[]> faucetSeen = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> faucetReadAt = new ConcurrentHashMap<>();
+    /** The page (site.js) looks for this marker in the hover text of the one short chat line below (kept under the 256-byte compression threshold so it arrives uncompressed). */
+    private static final String FAUCET_MARK = "cathfaucet:";
 
     Cookies(SomniaSkyblockPlugin plugin) {
         this.plugin = plugin;
@@ -730,6 +741,7 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
             boolean buff = active(profile);
             flight(player, profile, buff);
             outOfStt(player, profile, buff, now);
+            faucetWindow(player, profile, buff, now);
             if (plugin.stats() != null) {
                 plugin.stats().refreshListName(player);
             }
@@ -802,6 +814,8 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
         titled.remove(id);
         sttSeen.remove(id);
         sttWei.remove(id);
+        faucetSeen.remove(id);
+        faucetReadAt.remove(id);
     }
 
     /** Balance read every 10 s (async); the title is re-sent every 2 s with a 4 s stay, so it never fades or flickers. */
@@ -842,6 +856,53 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
                     Title.Times.times(Duration.ZERO, Duration.ofSeconds(4), Duration.ofMillis(300)));
             player.showTitle(title);
         }
+    }
+
+    /**
+     * Cookie + browser client only: when the purse is below the live gas reserve, tell the page to open the
+     * official faucet once for this low-balance episode. Java clients and players without a Booster get nothing
+     * here. Declining or a failed claim changes nothing: the sponsor top-up in WalletService still refills the purse.
+     */
+    private void faucetWindow(Player player, Profile profile, boolean buff, long now) {
+        UUID id = player.getUniqueId();
+        if (!buff || profile == null || profile.wallet == null || profile.wallet.isBlank()
+                || !plugin.wallets().canSign(profile) || !RealIp.isEagler(player.getAddress())) {
+            return;
+        }
+        Long last = faucetReadAt.get(id);
+        if ((last == null || now - last > 10_000L) && faucetReading.add(id)) {
+            faucetReadAt.put(id, now);
+            String wallet = profile.wallet;
+            Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                try {
+                    // The reserve is read off the main thread: it may ask the node for the gas price.
+                    faucetSeen.put(id, new BigInteger[]{plugin.wallets().balanceWei(wallet), plugin.wallets().cookieGasReserve()});
+                } catch (Exception ignored) {
+                    // keep the last value
+                } finally {
+                    faucetReading.remove(id);
+                }
+            });
+        }
+        BigInteger[] seen = faucetSeen.get(id);
+        if (seen == null) {
+            return;
+        }
+        if (seen[0].compareTo(seen[1]) >= 0) {
+            faucetEpisode.remove(id);
+            return;
+        }
+        if (faucetEpisode.add(id)) {
+            sendFaucetWindow(player, profile);
+        }
+    }
+
+    /** Hidden address marker for the page, then a plain explanation for the player. */
+    private void sendFaucetWindow(Player player, Profile profile) {
+        player.sendMessage(Component.text("Faucet window.", NamedTextColor.GRAY)
+                .hoverEvent(HoverEvent.showText(Component.text(FAUCET_MARK + profile.wallet))));
+        player.sendMessage(Component.text("A faucet window opened over the game. Press Send 1 STT there yourself. "
+                + "Closing it is fine: your Booster Cookie still tops up your gas.", NamedTextColor.GRAY));
     }
 
     void clearOutOfStt(Player player) {
@@ -895,6 +956,14 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
             plugin.market().giveOrStash(player.getUniqueId(), KEY, 1, true);
             plugin.getLogger().info("Dev: " + player.getName() + " took a Booster item.");
             player.sendMessage(Component.text("[DEV] ", NamedTextColor.RED).append(Component.text("Booster item added to your inventory (needs a bag write).", NamedTextColor.GRAY)));
+        });
+        view.set(24, Market.icon(Material.WATER_BUCKET, "Show the faucet window", NamedTextColor.AQUA, List.of(
+                "Web client only: opens the faucet window", "in your browser. You press Send yourself.", "~Sends nothing, spends nothing.", "!Click to show")), c -> {
+            if (!RealIp.isEagler(player.getAddress())) {
+                player.sendMessage(Component.text("[DEV] ", NamedTextColor.RED).append(Component.text("The faucet window only opens in the web client.", NamedTextColor.GRAY)));
+                return;
+            }
+            sendFaucetWindow(player, profile);
         });
         view.set(22, Market.icon(Material.ARROW, "Close", NamedTextColor.GRAY, List.of()), c -> player.closeInventory());
         player.openInventory(view.getInventory());
