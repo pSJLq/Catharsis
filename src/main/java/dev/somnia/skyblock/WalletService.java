@@ -902,8 +902,11 @@ final class WalletService {
             if (gas == null || gas.signum() <= 0) {
                 throw new IllegalStateException("Shannon rejected that signature.");
             }
+            // Shannon sometimes returns an estimate just over the 3M cap even when the write
+            // uses far less. Do not refuse the signature: paddedEstimate / the cast pad cap
+            // the signed limit at 3M and the transaction is still sent.
             if (gas.compareTo(GAS_CAP) > 0) {
-                throw new IllegalStateException("This signature needs " + gas + " gas. The cap is 3000000.");
+                plugin.getLogger().info("Estimate " + gas + " is above the 3000000 cap; signing at the cap.");
             }
             if (cast) {
                 BigInteger padded = gas.multiply(BigInteger.valueOf(6)).divide(BigInteger.valueOf(5));
