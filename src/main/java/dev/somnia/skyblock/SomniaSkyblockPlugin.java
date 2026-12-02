@@ -89,6 +89,12 @@ public final class SomniaSkyblockPlugin extends JavaPlugin {
             getServer().getPluginManager().registerEvents(words, this);
             getLogger().info("Word contract " + wallets.wordContract());
             getLogger().info("AOTV contract " + wallets.aotvContract());
+            if (!wallets.gearContract().isBlank()) {
+                getLogger().info("Gear contract " + wallets.gearContract());
+            }
+            if (!wallets.itemsContract().isBlank()) {
+                getLogger().info("Items contract " + wallets.itemsContract());
+            }
         }
         moves = new MoveServer(this);
         moves.start();

@@ -84,6 +84,7 @@ import org.web3j.protocol.core.methods.response.TransactionReceipt;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -2241,13 +2242,27 @@ final class WordChain implements Listener {
         UUID id = player.getUniqueId();
         Profile profile = plugin.profiles().get(id);
         BigInteger[] next = copy(target);
+        List<String[][]> metas = new ArrayList<>();
+        for (Batch batch : batches) {
+            metas.add(gearMeta(player, batch.slots, batch.words));
+        }
         plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
             Exception failure = null;
             int landed = 0;
             try {
-                for (Batch batch : batches) {
-                    plugin.wallets().writeWords(profile, batch.slots, batch.words);
+                for (int b = 0; b < batches.size(); b++) {
+                    Batch batch = batches.get(b);
+                    String[][] meta = metas.get(b);
+                    plugin.wallets().writeWords(profile, batch.slots, batch.words, meta[0], meta[1], meta[2], meta[3]);
                     landed++;
+                    if (plugin.wallets().hasGearMint(batch.words)) {
+                        BigInteger[] onchain = plugin.wallets().wordsOf(profile.wallet);
+                        for (int slot : batch.slots) {
+                            if (slot >= 0 && slot < BAG && slot < onchain.length) {
+                                next[slot] = onchain[slot] == null ? ZERO : onchain[slot];
+                            }
+                        }
+                    }
                 }
             } catch (Exception exception) {
                 failure = exception;
@@ -3234,6 +3249,20 @@ final class WordChain implements Listener {
     }
 
     /** /withdraw blade <address>: the Voidstep Blade in hand leaves the game for the player's main wallet (server-attested). */
+    boolean withdrawNft(Player player, String to) {
+        Seat seat = seats.get(player.getUniqueId());
+        if (plugin.hold().offchain(player) || seat == null || !seat.loaded) {
+            tell(player, "The chain inventory is still loading.", NamedTextColor.RED);
+            return false;
+        }
+        int slot = player.getInventory().getHeldItemSlot();
+        Long gear = gearSerial(player.getInventory().getItem(slot));
+        if (gear != null && slot != STAR && isGear(seat.words[slot]) && serial(seat.words[slot]) == gear) {
+            return withdrawGear(player, to, slot, gear);
+        }
+        return withdrawBlade(player, to);
+    }
+
     boolean withdrawBlade(Player player, String to) {
         Seat seat = seats.get(player.getUniqueId());
         if (plugin.hold().offchain(player) || seat == null || !seat.loaded) {
@@ -3287,6 +3316,129 @@ final class WordChain implements Listener {
                         paint(online, now.words);
                     }
                     online.sendMessage(plugin.realm().txLine("Voidstep Blade #" + serial + " is now on " + WalletService.shortAddress(to) + ". /deposit-nft " + serial + " brings it back.", hash));
+                }
+                if (online != null && (now.again || now.trustLocal || !now.breaks.isEmpty() || now.trusted != null)) {
+                    schedule(online);
+                }
+            });
+        });
+        return true;
+    }
+
+    private boolean withdrawGear(Player player, String to, int slot, long serial) {
+        Seat seat = seats.get(player.getUniqueId());
+        if (busy(player)) {
+            tell(player, "A signature is already in flight. Try again in a moment.", NamedTextColor.YELLOW);
+            return false;
+        }
+        seat.bagBusy = true;
+        tell(player, "Signing the withdraw of item #" + serial + " to " + WalletService.shortAddress(to) + ".", NamedTextColor.GRAY);
+        UUID id = player.getUniqueId();
+        Profile profile = plugin.profiles().get(id);
+        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+            Exception failure = null;
+            TransactionReceipt receipt = null;
+            try {
+                receipt = plugin.wallets().withdrawGear(profile, slot, to);
+            } catch (Exception exception) {
+                failure = exception;
+            }
+            Exception error = failure;
+            String hash = receipt == null ? null : receipt.getTransactionHash();
+            plugin.getServer().getScheduler().runTask(plugin, () -> {
+                Seat now = seats.get(id);
+                if (now == null) {
+                    return;
+                }
+                now.bagBusy = false;
+                Player online = plugin.getServer().getPlayer(id);
+                if (error != null) {
+                    if (online != null) {
+                        tell(online, noGas(error) ? "Not enough STT for gas, use /deposit." : "Withdraw failed: " + blame(error), NamedTextColor.RED);
+                    }
+                    return;
+                }
+                now.words[slot] = ZERO;
+                if (online != null) {
+                    ItemStack held = online.getInventory().getItem(slot);
+                    Long still = gearSerial(held);
+                    if (still != null && still.longValue() == serial) {
+                        online.getInventory().setItem(slot, null);
+                    } else {
+                        paint(online, now.words);
+                    }
+                    online.sendMessage(plugin.realm().txLine("Item #" + serial + " is now on " + WalletService.shortAddress(to) + ". /deposit-nft gear " + serial + " brings it back.", hash));
+                }
+                if (online != null && (now.again || now.trustLocal || !now.breaks.isEmpty() || now.trusted != null)) {
+                    schedule(online);
+                }
+            });
+        });
+        return true;
+    }
+
+    /** /deposit-nft gear <serial>: a SkyGear token the game wallet owns again goes into a free slot. */
+    boolean depositGear(Player player, long serial) {
+        Seat seat = seats.get(player.getUniqueId());
+        if (plugin.hold().offchain(player) || seat == null || !seat.loaded) {
+            tell(player, "The chain inventory is still loading.", NamedTextColor.RED);
+            return false;
+        }
+        if (busy(player)) {
+            tell(player, "A signature is already in flight. Try again in a moment.", NamedTextColor.YELLOW);
+            return false;
+        }
+        BigInteger[] base = base(seat);
+        int slot = emptySlot(seat.words, base);
+        if (slot < 0 || player.getInventory().getItem(slot) != null) {
+            tell(player, "Free an inventory slot first.", NamedTextColor.RED);
+            return false;
+        }
+        seat.bagBusy = true;
+        UUID id = player.getUniqueId();
+        Profile profile = plugin.profiles().get(id);
+        tell(player, "Checking item #" + serial + " on Somnia.", NamedTextColor.GRAY);
+        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+            Exception failure = null;
+            TransactionReceipt receipt = null;
+            try {
+                String owner = plugin.wallets().gearOwner(serial);
+                if (owner == null || !owner.equalsIgnoreCase(profile.wallet)) {
+                    throw new IllegalStateException("That item is not in this game wallet.");
+                }
+                if (plugin.wallets().gearLocked(serial)) {
+                    throw new IllegalStateException("That item is already in the game.");
+                }
+                receipt = plugin.wallets().depositGear(profile, slot, serial);
+            } catch (Exception exception) {
+                failure = exception;
+            }
+            Exception error = failure;
+            String hash = receipt == null ? null : receipt.getTransactionHash();
+            plugin.getServer().getScheduler().runTask(plugin, () -> {
+                Seat now = seats.get(id);
+                if (now == null) {
+                    return;
+                }
+                now.bagBusy = false;
+                Player online = plugin.getServer().getPlayer(id);
+                if (error != null) {
+                    if (online != null) {
+                        tell(online, noGas(error) ? "Not enough STT for gas, use /deposit." : "Deposit failed: " + blame(error), NamedTextColor.RED);
+                    }
+                    return;
+                }
+                BigInteger word;
+                try {
+                    BigInteger[] onchain = plugin.wallets().wordsOf(profile.wallet);
+                    word = onchain[slot];
+                } catch (Exception exception) {
+                    word = gearWord(serial, 0);
+                }
+                now.words[slot] = word == null ? ZERO : word;
+                if (online != null) {
+                    paint(online, now.words);
+                    online.sendMessage(plugin.realm().txLine("Item #" + serial + " is back in your bag.", hash));
                 }
                 if (online != null && (now.again || now.trustLocal || !now.breaks.isEmpty() || now.trusted != null)) {
                     schedule(online);
@@ -3472,9 +3624,16 @@ final class WordChain implements Listener {
         if (serial != null) {
             return aotvWord(serial);
         }
+        Long gear = gearSerial(stack);
         int item = HoldItems.id(stack, plugin);
+        if (gear != null && item != 0 && !plugin.wallets().gearContract().isBlank()) {
+            return gearWord(gear, item);
+        }
         if (item == 0) {
             return ZERO;
+        }
+        if (HoldItems.unique(stack) && !plugin.wallets().gearContract().isBlank()) {
+            return gearMintWord(item);
         }
         return stackWord(item, Math.min(64, stack.getAmount()));
     }
@@ -3485,6 +3644,9 @@ final class WordChain implements Listener {
         }
         if (isAotv(word)) {
             return aspect(serial(word));
+        }
+        if (isGear(word)) {
+            return gearStack(word);
         }
         if (!isFungible(word)) {
             return null;
@@ -3525,6 +3687,48 @@ final class WordChain implements Listener {
             return null;
         }
         return stack.getItemMeta().getPersistentDataContainer().get(new NamespacedKey(plugin, "aotv"), PersistentDataType.LONG);
+    }
+
+    private Long gearSerial(ItemStack stack) {
+        long gear = HoldItems.gearOf(plugin, stack);
+        return gear > 0 ? gear : null;
+    }
+
+    private ItemStack gearStack(BigInteger word) {
+        ItemStack stack = HoldItems.stack(plugin, itemId(word), 1, 0);
+        if (stack == null) {
+            return null;
+        }
+        long serial = serial(word);
+        if (serial > 0) {
+            HoldItems.stamp(plugin, stack, serial);
+        }
+        HoldItems.makeUnbreakable(stack);
+        return stack;
+    }
+
+    private BigInteger gearMintWord(int item) {
+        String contract = plugin.wallets().gearContract();
+        BigInteger address = new BigInteger(contract.substring(2), 16);
+        return BigInteger.valueOf(Integer.toUnsignedLong(item))
+                .or(BigInteger.ONE.shiftLeft(32))
+                .or(address.shiftLeft(64));
+    }
+
+    private BigInteger gearWord(long serial, int item) {
+        return gearMintWord(item).or(BigInteger.valueOf(serial).shiftLeft(224));
+    }
+
+    private boolean isGear(BigInteger word) {
+        if (word == null || word.equals(ZERO)) {
+            return false;
+        }
+        String contract = plugin.wallets().gearContract();
+        if (contract == null || contract.length() < 42) {
+            return false;
+        }
+        BigInteger want = new BigInteger(contract.substring(2), 16);
+        return word.shiftRight(64).and(MASK160).equals(want) && count(word) == 1 && itemId(word) != 0;
     }
 
     private BigInteger aotvWord(long serial) {
@@ -3831,7 +4035,19 @@ final class WordChain implements Listener {
     }
 
     private boolean sameTotals(BigInteger[] left, BigInteger[] right) {
-        return fungibleTotals(left).equals(fungibleTotals(right)) && serials(left).equals(serials(right));
+        return fungibleTotals(left).equals(fungibleTotals(right)) && uniqueKeys(left).equals(uniqueKeys(right));
+    }
+
+    private List<String> uniqueKeys(BigInteger[] words) {
+        List<String> keys = new ArrayList<>();
+        for (BigInteger word : words) {
+            if (word == null || word.equals(ZERO) || isFungible(word)) {
+                continue;
+            }
+            keys.add(word.shiftRight(64).and(MASK160).toString(16) + ":" + serial(word) + ":" + Integer.toUnsignedString(itemId(word)));
+        }
+        Collections.sort(keys);
+        return keys;
     }
 
     private Map<Integer, Integer> fungibleTotals(BigInteger[] words) {
@@ -3855,6 +4071,10 @@ final class WordChain implements Listener {
         for (BigInteger word : words) {
             if (isAotv(word)) {
                 serials.add(serial(word));
+            } else if (isGear(word)) {
+                long serial = serial(word);
+                // Keep two collections from colliding; mint sentinels (serial 0) key by item type and slot-independent count via a bag.
+                serials.add(serial != 0 ? (serial | (1L << 40)) : (0x40000000000L | Integer.toUnsignedLong(itemId(word))));
             }
         }
         return serials;
@@ -3927,6 +4147,53 @@ final class WordChain implements Listener {
         for (int i = 0; i < batch.slots.length; i++) {
             words[batch.slots[i]] = batch.words[i];
         }
+    }
+
+    private String[][] gearMeta(Player player, int[] slots, BigInteger[] words) {
+        int n = slots.length;
+        String[] keys = new String[n];
+        String[] labels = new String[n];
+        String[] reforges = new String[n];
+        String[] enchants = new String[n];
+        for (int i = 0; i < n; i++) {
+            keys[i] = "";
+            labels[i] = "";
+            reforges[i] = "";
+            enchants[i] = "";
+            if (!plugin.wallets().isGearMint(words[i])) {
+                continue;
+            }
+            ItemStack stack = player == null || !player.isOnline() ? null : stackInSlot(player, slots[i]);
+            if (stack == null || stack.getType().isAir()) {
+                stack = HoldItems.stack(plugin, itemId(words[i]), 1, 0);
+            }
+            if (stack == null) {
+                continue;
+            }
+            keys[i] = HoldItems.texture(stack, plugin);
+            labels[i] = HoldItems.label(stack, plugin);
+            reforges[i] = HoldItems.reforge(plugin, stack);
+            enchants[i] = HoldItems.enchants(stack);
+        }
+        return new String[][]{keys, labels, reforges, enchants};
+    }
+
+    private static ItemStack stackInSlot(Player player, int slot) {
+        if (slot < 0 || slot == STAR) {
+            return null;
+        }
+        if (slot < 36) {
+            return player.getInventory().getStorageContents()[slot];
+        }
+        if (slot < 40) {
+            ItemStack[] armor = player.getInventory().getArmorContents();
+            int i = slot - 36;
+            return i < armor.length ? armor[i] : null;
+        }
+        if (slot == 40) {
+            return player.getInventory().getItemInOffHand();
+        }
+        return null;
     }
 
     private long forgedSerial(TransactionReceipt receipt) {

@@ -130,7 +130,7 @@ final class EventTally implements Listener {
         var c = plugin.getConfig();
         String[][] map = {
                 {"chain.skills-contract", "skills"}, {"chain.hold-contract", "bag"}, {"chain.word-contract", "words"},
-                {"chain.profile-contract", "island"}, {"chain.aotv-contract", "sword"}, {"chain.realm-contract", "market"},
+                {"chain.profile-contract", "island"}, {"chain.aotv-contract", "sword"}, {"chain.gear-contract", "gear"}, {"chain.items-contract", "items"}, {"chain.realm-contract", "market"},
                 {"chain.bin-contract", "market"}, {"chain.keys-contract", "keys"}};
         for (String[] m : map) {
             String v = c.getString(m[0], "");

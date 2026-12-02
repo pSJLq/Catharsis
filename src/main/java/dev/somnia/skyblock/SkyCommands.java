@@ -128,43 +128,49 @@ final class SkyCommands implements CommandExecutor, TabCompleter {
         return true;
     }
 
-    /** /withdraw blade <address>: the Voidstep Blade NFT in hand moves to a main wallet (no key export, server-attested). */
+    /** /withdraw nft <address> (or /withdraw blade): the unique item in hand moves to a main wallet (server-attested). */
     private boolean withdrawBlade(Player player, String[] args) {
         if (args.length != 2 || !args[1].matches("(?i)0x[0-9a-f]{40}")) {
-            player.sendMessage(Component.text("Usage: /withdraw blade <address>  (hold the Voidstep Blade)", NamedTextColor.YELLOW));
+            player.sendMessage(Component.text("Usage: /withdraw nft <address>  (hold the unique item)", NamedTextColor.YELLOW));
             return true;
         }
         if (plugin.words() == null) {
             player.sendMessage(Component.text("NFT withdraws are not available on this server.", NamedTextColor.RED));
             return true;
         }
-        plugin.words().withdrawBlade(player, args[1]);
+        plugin.words().withdrawNft(player, args[1]);
         return true;
     }
 
     /** /deposit-nft <serial>: brings a Voidstep Blade back after it is sent to the game wallet. */
     private boolean depositNft(Player player, String[] args) {
+        boolean gear = args.length == 2 && args[0].equalsIgnoreCase("gear");
+        String raw = gear ? args[1] : (args.length == 1 ? args[0] : "");
         long serial;
         try {
-            serial = args.length == 1 ? Long.parseLong(args[0].replace("#", "")) : -1;
+            serial = raw.isEmpty() ? -1 : Long.parseLong(raw.replace("#", ""));
         } catch (NumberFormatException exception) {
             serial = -1;
         }
         if (serial <= 0) {
-            player.sendMessage(Component.text("Usage: /deposit-nft <serial>. Send the blade to your game wallet (/deposit) first.", NamedTextColor.YELLOW));
+            player.sendMessage(Component.text("Usage: /deposit-nft <serial> or /deposit-nft gear <serial>. Send the item to your game wallet (/deposit) first.", NamedTextColor.YELLOW));
             return true;
         }
         if (plugin.words() == null) {
             player.sendMessage(Component.text("NFT deposits are not available on this server.", NamedTextColor.RED));
             return true;
         }
-        plugin.words().depositBlade(player, serial);
+        if (gear) {
+            plugin.words().depositGear(player, serial);
+        } else {
+            plugin.words().depositBlade(player, serial);
+        }
         return true;
     }
 
     private boolean withdraw(Player player, Profile profile, String[] args) {
         if (args.length != 2) {
-            player.sendMessage(Component.text("Usage: /withdraw <amount> <address>  or  /withdraw blade <address>", NamedTextColor.YELLOW));
+            player.sendMessage(Component.text("Usage: /withdraw <amount> <address>  or  /withdraw nft <address>", NamedTextColor.YELLOW));
             return true;
         }
         BigDecimal amount;

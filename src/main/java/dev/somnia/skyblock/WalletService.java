@@ -343,6 +343,16 @@ final class WalletService {
         return value == null ? "" : value.trim();
     }
 
+    String gearContract() {
+        String value = plugin.getConfig().getString("chain.gear-contract", "");
+        return value == null ? "" : value.trim();
+    }
+
+    String itemsContract() {
+        String value = plugin.getConfig().getString("chain.items-contract", "");
+        return value == null ? "" : value.trim();
+    }
+
     boolean wordEnabled() {
         return plugin.getConfig().getBoolean("chain.enabled") && !wordContract().isBlank() && !aotvContract().isBlank();
     }
@@ -622,8 +632,20 @@ final class WalletService {
     }
 
     TransactionReceipt writeWords(Profile profile, int[] slots, BigInteger[] words) throws Exception {
-        // write()/writePacked set slots to absolute values, so a resend is safe: retry with a fresh nonce before the caller rolls back.
-        return sendPackedRetry(profile, wordContract(), encodeBagWrite(slots, words));
+        return writeWords(profile, slots, words, null, null, null, null);
+    }
+
+    TransactionReceipt writeWords(
+            Profile profile,
+            int[] slots,
+            BigInteger[] words,
+            String[] keys,
+            String[] labels,
+            String[] reforges,
+            String[] enchants
+    ) throws Exception {
+        // write()/writePacked/writeGear set slots to absolute values, so a resend is safe: retry with a fresh nonce before the caller rolls back.
+        return sendPackedRetry(profile, wordContract(), encodeBagWrite(slots, words, keys, labels, reforges, enchants));
     }
 
     /**
@@ -632,7 +654,7 @@ final class WalletService {
      * is repeated up to 3 times, which is safe because those functions set absolute values and the caller serialises sends.
      */
     String submitWords(Profile profile, int[] slots, BigInteger[] words) throws Exception {
-        String data = encodeBagWrite(slots, words);
+        String data = encodeBagWrite(slots, words, null, null, null, null);
         Exception last = null;
         for (int attempt = 1; attempt <= 3; attempt++) {
             try {
@@ -685,6 +707,40 @@ final class WalletService {
                 Collections.emptyList()
         );
         return sendPacked(profile, wordContract(), FunctionEncoder.encode(function));
+    }
+
+    /** SkyWord3.withdrawGear(slot, to): a unique tool, weapon or armor piece leaves the bag. */
+    TransactionReceipt withdrawGear(Profile profile, int slot, String to) throws Exception {
+        if (to == null || !to.matches("(?i)0x[0-9a-f]{40}")) {
+            throw new IllegalArgumentException("That is not an address.");
+        }
+        Function function = new Function(
+                "withdrawGear",
+                List.of(new Uint8(BigInteger.valueOf(slot)), new Address(to)),
+                Collections.emptyList()
+        );
+        return sendPacked(profile, wordContract(), FunctionEncoder.encode(function));
+    }
+
+    /** SkyWord3.depositGear(slot, serial): a SkyGear token the game wallet owns again goes back into the bag. */
+    TransactionReceipt depositGear(Profile profile, int slot, long serial) throws Exception {
+        Function function = new Function(
+                "depositGear",
+                List.of(new Uint8(BigInteger.valueOf(slot)), new Uint256(BigInteger.valueOf(serial))),
+                Collections.emptyList()
+        );
+        return sendPacked(profile, wordContract(), FunctionEncoder.encode(function));
+    }
+
+    String gearOwner(long serial) throws IOException {
+        Function function = new Function("ownerOf", List.of(new Uint256(BigInteger.valueOf(serial))), Collections.emptyList());
+        String raw = call("0x0000000000000000000000000000000000000000", gearContract(), function);
+        return "0x" + raw.substring(raw.length() - 40);
+    }
+
+    boolean gearLocked(long serial) throws IOException {
+        Function function = new Function("locked", List.of(new Uint256(BigInteger.valueOf(serial))), Collections.emptyList());
+        return new BigInteger(1, Numeric.hexStringToByteArray(call("0x0000000000000000000000000000000000000000", gearContract(), function))).signum() != 0;
     }
 
     /** SkyWord2.depositNft(slot, serial): a blade the game wallet owns again goes back into the bag. */
@@ -1205,18 +1261,75 @@ final class WalletService {
     }
 
 
-    /** Plain fungible 1- or 2-slot layouts go to writePacked (36-byte calldata). NFT/serial or larger diffs keep write(). */
-    private static String encodeBagWrite(int[] slots, BigInteger[] words) {
+    /** Plain fungible 1- or 2-slot layouts go to writePacked (36-byte calldata). New unique items use writeGear. Other diffs keep write(). */
+    private String encodeBagWrite(
+            int[] slots,
+            BigInteger[] words,
+            String[] keys,
+            String[] labels,
+            String[] reforges,
+            String[] enchants
+    ) {
         if (canWritePacked(slots, words)) {
             return FunctionEncoder.encode(new Function(
                     "writePacked",
                     List.of(new Bytes32(packPlain(slots, words))),
                     Collections.emptyList()));
         }
+        if (hasGearMint(words)) {
+            return FunctionEncoder.encode(new Function(
+                    "writeGear",
+                    List.of(
+                            words8(slots),
+                            wordsBig(words),
+                            utf8s(keys, slots.length),
+                            utf8s(labels, slots.length),
+                            utf8s(reforges, slots.length),
+                            utf8s(enchants, slots.length)
+                    ),
+                    Collections.emptyList()));
+        }
         return FunctionEncoder.encode(new Function(
                 "write",
                 List.of(words8(slots), wordsBig(words)),
                 Collections.emptyList()));
+    }
+
+    boolean hasGearMint(BigInteger[] words) {
+        if (words == null) {
+            return false;
+        }
+        for (BigInteger word : words) {
+            if (isGearMint(word)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    boolean isGearMint(BigInteger word) {
+        if (word == null || word.signum() == 0) {
+            return false;
+        }
+        String contract = gearContract();
+        if (contract == null || contract.length() < 42) {
+            return false;
+        }
+        BigInteger want = new BigInteger(contract.substring(2), 16);
+        BigInteger mask160 = BigInteger.ONE.shiftLeft(160).subtract(BigInteger.ONE);
+        BigInteger mask32 = BigInteger.ONE.shiftLeft(32).subtract(BigInteger.ONE);
+        return word.shiftRight(64).and(mask160).equals(want)
+                && word.shiftRight(32).and(BigInteger.valueOf(0xffff)).intValue() == 1
+                && word.shiftRight(224).and(mask32).signum() == 0;
+    }
+
+    private static DynamicArray<Utf8String> utf8s(String[] values, int length) {
+        List<Utf8String> list = new ArrayList<>();
+        for (int i = 0; i < length; i++) {
+            String value = values != null && i < values.length && values[i] != null ? values[i] : "";
+            list.add(new Utf8String(value));
+        }
+        return new DynamicArray<>(Utf8String.class, list);
     }
 
     private static boolean canWritePacked(int[] slots, BigInteger[] words) {
