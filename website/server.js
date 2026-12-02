@@ -159,7 +159,7 @@ function isClientIndex(file) {
 // The 76 MB client itself is never modified on disk or committed; a derived copy lives in site/.cache.
 async function ensureHookedClient(file, st) {
   const key = statKey(st) + '-fh2';
-  const out = cachePath(file, key, '.hooked');
+  const out = cachePath(file, key, '.hooked.html');
   try {
     const hs = await fs.promises.stat(out);
     if (hs.isFile() && hs.size === st.size + EARLY_HOOK_TAG.length) return { file: out, st: hs };
@@ -192,6 +192,10 @@ async function ensureHookedClient(file, st) {
 }
 
 async function sendStatic(req, res, status, file, st) {
+  // MIME and compression follow the original path. The hooked client copy is a
+  // .hooked.html cache file; using path.extname(file) after the swap used to
+  // send application/octet-stream and Firefox downloaded the game instead of playing it.
+  const sourceFile = file;
   if (isClientIndex(file) && status === 200) {
     try {
       const hooked = await ensureHookedClient(file, st);
@@ -201,7 +205,7 @@ async function sendStatic(req, res, status, file, st) {
       console.error('static: could not inject the client hook', e && e.message);
     }
   }
-  const ext = path.extname(file).toLowerCase();
+  const ext = path.extname(sourceFile).toLowerCase();
   const head = req.method === 'HEAD';
   const etag = '"' + statKey(st) + '"';
   const headers = {
