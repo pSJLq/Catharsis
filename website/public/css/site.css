@@ -346,8 +346,9 @@ button, input { font: inherit; color: inherit; }
 .guide-trio img,
 .news-card img,
 .mega-pane img,
+.place img,
 .ward-row img {
-  filter: grayscale(0.45) contrast(1.15) brightness(0.62) saturate(0.4);
+  filter: grayscale(0.3) contrast(1.1) brightness(0.7) saturate(0.6);
 }
 .hero-bg {
   position: absolute;
@@ -1172,3 +1173,104 @@ html.is-grabbed, html.is-grabbed body { overflow: hidden; }
   background: #fff;
 }
 .stage-faucet-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 8px; flex: 0 0 auto; }
+
+/* Donate easter egg: small and quiet on purpose. */
+.tip-peek {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #6f6f6f;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.tip-peek:hover, .tip-peek:focus-visible { color: #cfcfcf; }
+.tip-form { margin: 10px 0 0; max-width: 320px; }
+.tip-form p { margin: 0 0 6px; color: #8a8a8a; font-size: 13px; line-height: 1.45; }
+.tip-row { display: flex; gap: 6px; }
+.tip-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid #333;
+  background: #141414;
+  color: #ddd;
+  font: 12px/1.3 Consolas, ui-monospace, monospace;
+}
+.tip-row button, .tip-arms button {
+  padding: 4px 10px;
+  border: 1px solid #333;
+  background: #1b1b1b;
+  color: #cfcfcf;
+  font-size: 13px;
+  cursor: pointer;
+}
+.tip-row button:hover, .tip-arms button:hover { border-color: var(--green-line); color: #fff; }
+.tip-msg { min-height: 1em; }
+.tip-arms { display: flex; gap: 8px; margin: 10px 0 0; }
+.tip-arms[hidden], .tip-form[hidden] { display: none; }
+.tip-arms button { display: grid; place-items: center; padding: 4px; }
+.tip-target { position: relative; display: inline-block; }
+.tip-target.is-hit .mark-face { animation: tip-wobble 0.42s ease-out; }
+@keyframes tip-wobble {
+  0% { transform: none; }
+  25% { transform: translateX(-5px) rotate(-4deg); }
+  55% { transform: translateX(4px) rotate(3deg); }
+  80% { transform: translateX(-2px) rotate(-1deg); }
+  100% { transform: none; }
+}
+.tip-fly { position: fixed; left: 0; top: 0; z-index: 90; pointer-events: none; }
+.tip-fly svg { display: block; }
+.tip-splat, .tip-stuck {
+  position: absolute;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  transition: opacity 0.9s ease, transform 0.9s ease;
+}
+.tip-splat {
+  width: 34px;
+  height: 26px;
+  background:
+    radial-gradient(circle at 50% 50%, #c8302a 0 38%, transparent 40%),
+    radial-gradient(circle at 18% 30%, #c8302a 0 12%, transparent 14%),
+    radial-gradient(circle at 82% 70%, #a82620 0 13%, transparent 15%),
+    radial-gradient(circle at 70% 18%, #e04a3a 0 9%, transparent 11%);
+  opacity: 0.92;
+}
+.tip-stuck svg { display: block; transform: rotate(-35deg); }
+.tip-splat.is-gone { opacity: 0; transform: translate(-50%, -20%); }
+.tip-stuck.is-gone { opacity: 0; transform: translate(-50%, 60px) rotate(40deg); }
+@media (prefers-reduced-motion: reduce) {
+  .tip-target.is-hit .mark-face { animation: none; }
+}
+
+/* Where you go: four places on the home page. */
+.places { background: #0a0a0a; }
+.place-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 18px; margin-top: 18px; }
+.place { margin: 0; background: #111; border: 1px solid #222; overflow: hidden; transition: border-color 0.2s ease, transform 0.2s ease; }
+.place:hover { border-color: #3c5a2c; transform: translateY(-2px); }
+.place img { width: 100%; height: 150px; object-fit: cover; display: block; transition: filter 0.3s ease; }
+.place:hover img { filter: grayscale(0.1) contrast(1.1) brightness(0.85) saturate(0.8); }
+.place h3 { margin: 12px 14px 4px; font-family: var(--pixel); font-size: 15px; font-weight: 400; color: #fff; }
+.place h3 .soon { margin: 0 0 0 6px; font-size: 10px; vertical-align: middle; }
+.place p { margin: 0 14px 14px; color: #bdbdbd; font-size: 14px; }
+.place.is-soon img { filter: grayscale(0.7) contrast(1.1) brightness(0.5) saturate(0.3); }
+.promo img { transition: filter 0.3s ease; }
+.promo:hover img { filter: grayscale(0.1) contrast(1.1) brightness(0.85) saturate(0.8); }
+.faq code, .guide code { font-family: Consolas, ui-monospace, monospace; color: #cfe8c0; }
+@media (max-width: 900px) {
+  .place-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  .place-grid { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .place, .place img, .promo img { transition: none; }
+  .place:hover { transform: none; }
+}
+/* Footer on phones: one column, so the ledge picture no longer pushes the page sideways. */
+@media (max-width: 760px) {
+  .hall-grid { grid-template-columns: 1fr; align-items: start; }
+  .hall-links { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hall-ledge { width: 100%; justify-self: stretch; }
+}

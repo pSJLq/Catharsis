@@ -12,7 +12,7 @@
     <div class="wrap hall-grid">
       <div class="hall-brand">
         <div class="studio-marks">
-          <img class="mark-face" src="/img/mark-face.png?v=2" alt="">
+          <span class="tip-target" data-tip-target><img class="mark-face" src="/img/mark-face.png?v=2" alt=""></span>
           <img class="mark-s" src="/img/mark-s.png?v=3" alt="">
         </div>
         <p class="donate-kicker">Donate</p>
@@ -21,7 +21,21 @@
         </p>
         <p class="donate-more">
           <a href="https://explorer.somnia.network/address/0x85b7D75cf35efC7E636FbDf3E82C92c6ceB5AC9D" target="_blank" rel="noreferrer">View on Somnia</a>
+          <button type="button" class="tip-peek" data-tip-open aria-expanded="false">Throw something?</button>
         </p>
+        <form class="tip-form" data-tip-form hidden>
+          <p>Send 5 SOMI on Somnia mainnet to the address above, then paste the transaction hash here. It unlocks a throw at the face.</p>
+          <div class="tip-row">
+            <label class="sr" for="tip-hash">Transaction hash</label>
+            <input id="tip-hash" name="hash" placeholder="0x..." autocomplete="off" spellcheck="false" maxlength="80">
+            <button type="submit">Check</button>
+          </div>
+          <p class="tip-msg" data-tip-msg role="status" aria-live="polite"></p>
+        </form>
+        <div class="tip-arms" data-tip-arms hidden>
+          <button type="button" data-throw="axe" title="Throw an axe" aria-label="Throw an axe"><svg viewBox="0 0 16 16" width="20" height="20" shape-rendering="crispEdges" aria-hidden="true"><path fill="#7a5230" d="M3 12h2v2H3zM5 10h2v2H5zM7 8h2v2H7z"/><path fill="#5a3a20" d="M2 13h2v2H2z"/><path fill="#b8c0c8" d="M8 2h3v1H8zM7 3h6v1H7zM7 4h7v2H7zM8 6h6v1H8zM9 7h4v1H9z"/><path fill="#e8eef2" d="M11 3h2v1h-2zM12 4h2v2h-2z"/></svg></button>
+          <button type="button" data-throw="tomato" title="Throw a tomato" aria-label="Throw a tomato"><svg viewBox="0 0 16 16" width="20" height="20" shape-rendering="crispEdges" aria-hidden="true"><path fill="#3f8a2a" d="M7 2h2v1H7zM5 3h6v1H5z"/><path fill="#c8302a" d="M5 4h6v1H5zM3 5h10v1H3zM2 6h12v5H2zM3 11h10v1H3zM5 12h6v1H5z"/><path fill="#ff6a5a" d="M4 6h2v2H4z"/><path fill="#8e1e1a" d="M11 9h2v2h-2zM9 11h3v1H9z"/></svg></button>
+        </div>
       </div>
       <div class="hall-links">
         <div>
@@ -52,7 +66,7 @@
         </div>
       </div>
       <div class="hall-ledge">
-        <img src="/img/ledge.jpg?v=1" alt="">
+        <img src="/img/ledge.jpg?v=20261202-art" alt="">
       </div>
     </div>
   </div>

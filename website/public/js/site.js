@@ -975,3 +975,101 @@
   }
   window.requestAnimationFrame(frame);
 })();
+
+// ---- Donate easter egg: after a real 5 SOMI transfer to the donate address (checked by the site on Somnia mainnet,
+// one transfer unlocks one browser), the visitor can throw an axe or a tomato at the face in the footer.
+(function () {
+  var open = document.querySelector("[data-tip-open]");
+  var form = document.querySelector("[data-tip-form]");
+  var arms = document.querySelector("[data-tip-arms]");
+  var target = document.querySelector("[data-tip-target]");
+  if (!open || !form || !arms || !target) return;
+  var KEY = "catharsis-tip";
+  var msg = form.querySelector("[data-tip-msg]");
+  var input = form.querySelector("input");
+  var reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var saved = null;
+  try { saved = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) { saved = null; }
+
+  function unlock() {
+    form.hidden = true;
+    arms.hidden = false;
+    open.textContent = "Throw something";
+    open.setAttribute("aria-expanded", "true");
+  }
+  if (saved && saved.token) unlock();
+
+  open.addEventListener("click", function () {
+    if (saved && saved.token) {
+      arms.hidden = !arms.hidden;
+      open.setAttribute("aria-expanded", String(!arms.hidden));
+      return;
+    }
+    form.hidden = !form.hidden;
+    open.setAttribute("aria-expanded", String(!form.hidden));
+    if (!form.hidden) input.focus();
+  });
+
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    var hash = input.value.trim();
+    var m = hash.match(/0x[0-9a-fA-F]{64}/);
+    if (!m) { msg.textContent = "Paste the transaction hash: 0x and 64 characters."; return; }
+    msg.textContent = "Checking Somnia mainnet...";
+    fetch("/api/tip", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hash: m[0] }) })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (!res.ok || !res.j.ok) { msg.textContent = (res.j && res.j.error) || "That did not work."; return; }
+        saved = { hash: m[0].toLowerCase(), token: res.j.token };
+        try { localStorage.setItem(KEY, JSON.stringify(saved)); } catch (e) {}
+        msg.textContent = "";
+        unlock();
+      })
+      .catch(function () { msg.textContent = "The check is not answering. Try again later."; });
+  });
+
+  function svgOf(kind) {
+    var b = arms.querySelector('[data-throw="' + kind + '"] svg');
+    return b ? b.cloneNode(true) : null;
+  }
+
+  function hit(kind) {
+    target.classList.remove("is-hit");
+    void target.offsetWidth;
+    target.classList.add("is-hit");
+    var mark = document.createElement("span");
+    mark.className = kind === "tomato" ? "tip-splat" : "tip-stuck";
+    if (kind === "axe") { var s = svgOf("axe"); if (s) { s.setAttribute("width", "34"); s.setAttribute("height", "34"); mark.appendChild(s); } }
+    mark.style.left = (25 + Math.random() * 50) + "%";
+    mark.style.top = (20 + Math.random() * 45) + "%";
+    target.appendChild(mark);
+    window.setTimeout(function () { mark.classList.add("is-gone"); }, kind === "tomato" ? 4200 : 1800);
+    window.setTimeout(function () { mark.remove(); }, kind === "tomato" ? 5200 : 2600);
+  }
+
+  arms.addEventListener("click", function (event) {
+    var btn = event.target.closest("[data-throw]");
+    if (!btn) return;
+    var kind = btn.getAttribute("data-throw");
+    if (reduced || !Element.prototype.animate) { hit(kind); return; }
+    var from = btn.getBoundingClientRect();
+    var to = target.getBoundingClientRect();
+    var fly = document.createElement("span");
+    fly.className = "tip-fly";
+    var s = svgOf(kind);
+    if (!s) return;
+    s.setAttribute("width", "30"); s.setAttribute("height", "30");
+    fly.appendChild(s);
+    document.body.appendChild(fly);
+    var x0 = from.left + from.width / 2 - 15, y0 = from.top + from.height / 2 - 15;
+    var x1 = to.left + to.width * (0.35 + Math.random() * 0.3) - 15, y1 = to.top + to.height * (0.3 + Math.random() * 0.3) - 15;
+    var peak = Math.min(y0, y1) - 90;
+    var spin = kind === "axe" ? 720 : 220;
+    var anim = fly.animate([
+      { transform: "translate(" + x0 + "px," + y0 + "px) rotate(0deg)" },
+      { transform: "translate(" + ((x0 + x1) / 2) + "px," + peak + "px) rotate(" + spin / 2 + "deg)", offset: 0.5 },
+      { transform: "translate(" + x1 + "px," + y1 + "px) rotate(" + spin + "deg)" }
+    ], { duration: 560, easing: "cubic-bezier(.3,.1,.6,1)" });
+    anim.onfinish = function () { fly.remove(); hit(kind); };
+  });
+})();

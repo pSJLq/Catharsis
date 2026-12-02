@@ -63,3 +63,7 @@ website/.cache/
 
 # Explorer runtime cache (rebuilt from the explorer API)
 explorer/data/
+
+# Donate easter egg: used transfer hashes (runtime state)
+website/data/tips.json
+website/data/tips.json.tmp

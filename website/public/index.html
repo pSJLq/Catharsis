@@ -18,7 +18,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/img/favicon-32.png">
   <link rel="icon" type="image/png" sizes="192x192" href="/img/favicon-192.png">
   <link rel="apple-touch-icon" href="/img/favicon-192.png">
-  <link rel="stylesheet" href="/css/site.css?v=20261202-faucet3">
+  <link rel="stylesheet" href="/css/site.css?v=20261202-art">
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -108,9 +108,21 @@
         <img src="/img/field.jpg" alt="Grass, wheat, and a cobblestone generator on the island, in daylight">
         <div>
           <h2 id="world-title">The island</h2>
-          <p>The world is already selected. Your name is typed inside the game, not on this page.</p>
-          <p>Breaks, crafts, and spells settle on Shannon. Movement stays on the server.</p>
+          <p>You start on your own floating island. Mine, chop, farm, and fight, then take the road to the Hub for quests, the Blacksmith, and the markets.</p>
+          <p>Your bag, skills, and collections settle on Shannon from your own game wallet. Movement stays on the server.</p>
           <a class="btn" href="/explore">Game explorer</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="band places" aria-labelledby="places-title">
+      <div class="wrap">
+        <h2 id="places-title">Where you go</h2>
+        <div class="place-grid">
+          <article class="place"><img src="/img/hub.jpg?v=20261202-art" alt="A blocky town square with a well and market stalls, floating at dusk" loading="lazy"><h3>The Hub</h3><p>The shared town. NPCs, quests, and everyone else.</p></article>
+          <article class="place"><img src="/img/forge.jpg?v=20261202-art" alt="A cobblestone furnace and an anvil on a small island" loading="lazy"><h3>The Blacksmith</h3><p>Custom swords and gear, up to the Voidstep Blade.</p></article>
+          <article class="place"><img src="/img/caves.jpg?v=20261202-art" alt="A mine tunnel with rails and a hanging lantern" loading="lazy"><h3>Darkvein Mine</h3><p>Stone and ore through /warp.</p></article>
+          <article class="place is-soon"><img src="/img/catacombs.jpg?v=20261202-art" alt="Stone stairs down to a shut iron gate" loading="lazy"><h3>Dungeons <span class="soon">Soon</span></h3><p>The gate stays shut for now.</p></article>
         </div>
       </div>
     </section>
@@ -146,22 +158,26 @@
             <p>Press Play. When the game finishes loading, click Done inside it. Click the window once so the mouse and keyboard stay in the game. Esc gives the cursor back.</p>
           </details>
           <details>
-            <summary>Where do I type my name?</summary>
-            <p>Inside the game. This page does not have a name field, and it does not store the name you choose.</p>
+            <summary>How do I sign up?</summary>
+            <p>Inside the game. Pick your name there, then type <code>/register</code> with a password twice. The password seals your game wallet, so do not reuse one from elsewhere. Next time, <code>/login</code>.</p>
+          </details>
+          <details>
+            <summary>Do I need tokens?</summary>
+            <p>Your actions are paid in STT on Somnia's Shannon testnet. <code>/deposit</code> shows your purse address and its balance. Testnet tokens and items have no value.</p>
           </details>
           <details>
             <summary>Can a friend join?</summary>
-            <p>Open this page on this computer and press Play. Everyone on this world shares the one island.</p>
+            <p>Yes. They press Play and register their own name. Invite them to your island with <code>/coop &lt;player&gt;</code>. Up to five players share one island.</p>
           </details>
           <details>
             <summary>What is the explorer?</summary>
-            <p>A list of recent game actions on Shannon: gathering, crafting, invites, and spells. It does not sign anything.</p>
+            <p>A list of recent game actions on Shannon: gathering, crafting, invites, and spells. It only reads, it does not sign anything.</p>
           </details>
         </div>
       </div>
     </section>
   </main>
   <!--layout:footer-->
-  <script src="/js/site.js?v=20261202-faucet3"></script>
+  <script src="/js/site.js?v=20261202-art"></script>
 </body>
 </html>

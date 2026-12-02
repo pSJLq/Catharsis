@@ -9,6 +9,7 @@ import { applyLayout } from './layout.js';
 import { handleExplorer } from '../explorer/server.js';
 import { handleWard, authed, originOk, readBody } from './ward.js';
 import { handleEvent } from './event.js';
+import { handleTip } from './tip.js';
 import { HOST, PORT, PUBLIC_URL, JOIN_URL, PAPER_HOST, PAPER_PORT, REWRITES, publicize } from './config.js';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
@@ -329,6 +330,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (await handleEvent(req, res, url.pathname, { authed, originOk, readBody })) return;
+    if (await handleTip(req, res, url.pathname, readBody)) return;
     if (await handleWard(req, res, url.pathname)) return;
     if (await handleExplorer(req, res, url.pathname)) return;
     if (url.pathname === '/api/join') {

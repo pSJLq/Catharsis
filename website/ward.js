@@ -19,6 +19,9 @@ const images = new Set([
   '/img/hub.jpg',
   '/img/caves.jpg',
   '/img/ledge.jpg',
+  '/img/forge.jpg',
+  '/img/market.jpg',
+  '/img/arena.jpg',
 ]);
 
 function sendJson(res, status, body, extra) {
