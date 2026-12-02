@@ -181,7 +181,6 @@ public final class SomniaSkyblockPlugin extends JavaPlugin {
         bind("deposit", commands);
         bind("withdraw", commands);
         bind("deposit-nft", commands);
-        bind("destroy", commands);
         bind("trade", commands);
         if (getCommand("exportkey") == null) {
             throw new IllegalStateException("plugin.yml has no command /exportkey");
