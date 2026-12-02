@@ -61,12 +61,19 @@ function artifact() { return JSON.parse(fs.readFileSync(ARTIFACT, "utf8")); }
 function uniqueMap() { return JSON.parse(fs.readFileSync(UNIQUE, "utf8")); }
 
 function loadAbi(name) {
-  if (fs.existsSync(ARTIFACT)) {
-    const a = artifact();
-    if (a[name] && a[name].abi) return a[name].abi;
+  const candidates = [
+    ARTIFACT,
+    path.join(__dirname, "word-packed.artifact.json"),
+    path.join(ROOT, "tmp/word-packed/word-packed.artifact.json"),
+    path.join(__dirname, "../../contracts", name + ".abi.json"),
+  ];
+  for (const p of candidates) {
+    if (!fs.existsSync(p)) continue;
+    const raw = JSON.parse(fs.readFileSync(p, "utf8"));
+    if (Array.isArray(raw)) return raw;
+    if (raw[name] && raw[name].abi) return raw[name].abi;
   }
-  const p = path.join(__dirname, "../../contracts", name + ".abi.json");
-  return JSON.parse(fs.readFileSync(p, "utf8"));
+  throw new Error("abi not found for " + name);
 }
 
 async function send(contract, fn, args, label) {

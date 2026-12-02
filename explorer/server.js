@@ -19,8 +19,10 @@ const ISLAND = chain.island.toLowerCase();
 const PURSE = ethers.getAddress(chain.purse);
 const WORD = chain.word ? ethers.getAddress(chain.word) : null;
 const AOTV = chain.aotv ? ethers.getAddress(chain.aotv) : null;
+const ITEMS = chain.items ? ethers.getAddress(chain.items) : null;
 const WORD_L = WORD ? WORD.toLowerCase() : '';
 const AOTV_L = AOTV ? AOTV.toLowerCase() : '';
+const ITEMS_L = ITEMS ? ITEMS.toLowerCase() : '';
 const SKILLS = chain.skills ? ethers.getAddress(chain.skills) : null;
 const SKILLS_L = SKILLS ? SKILLS.toLowerCase() : '';
 const PORT = 8787;
@@ -704,13 +706,14 @@ async function serveIcon(req, res, name) {
 }
 
 const SHANNON = 'https://shannon-explorer.somnia.network';
-const WATCH = [chain.island, chain.hold, chain.gear, chain.word, chain.aotv, chain.skills].filter(Boolean).map((address) => ethers.getAddress(address));
+const WATCH = [chain.island, chain.hold, chain.gear, chain.word, chain.aotv, chain.items, chain.skills].filter(Boolean).map((address) => ethers.getAddress(address));
 const CONTRACTS = [
   { name: 'Island', address: ethers.getAddress(chain.island), role: 'Island deeds (ERC-721), co-op and the Island Market' },
   { name: 'Hold', address: HOLD_PRETTY, role: 'Bags and chests' },
-  { name: 'Gear', address: GEAR_PRETTY, role: 'Tool traits' },
+  { name: 'Gear', address: GEAR_PRETTY, role: 'Unique gear (ERC-721)' },
   { name: 'Word', address: WORD, role: 'Spell words' },
   { name: 'AOTV', address: AOTV, role: 'Aspect of the Void' },
+  { name: 'Items', address: ITEMS, role: 'Ordinary bag stacks (ERC-1155)' },
   { name: 'Profile', address: chain.skills ? ethers.getAddress(chain.skills) : null, role: 'Progress per island deed: shared collections, skills, SkyBlock Level' },
   { name: 'Realm', address: chain.realm ? ethers.getAddress(chain.realm) : null, role: 'Bazaar, auctions, arena, Relic Pool' },
   { name: 'Bin', address: chain.bin ? ethers.getAddress(chain.bin) : null, role: 'Buy-It-Now listings' },
@@ -986,7 +989,7 @@ function perMinute() {
 }
 
 // Game contracts (current, then older generations) whose transactions make up the totals next to the per-minute rate.
-const GAME_NOW = [chain.island, chain.hold, chain.gear, chain.word, chain.aotv, chain.realm, chain.bin, chain.skills, chain.keys]
+const GAME_NOW = [chain.island, chain.hold, chain.gear, chain.word, chain.aotv, chain.items, chain.realm, chain.bin, chain.skills, chain.keys]
   .filter((address) => /^0x[0-9a-fA-F]{40}$/.test(String(address || '')));
 const GAME_OLD = Object.values(chain.legacy || {})
   .filter((address) => /^0x[0-9a-fA-F]{40}$/.test(String(address || '')) && !GAME_NOW.some((now) => now.toLowerCase() === String(address).toLowerCase()));

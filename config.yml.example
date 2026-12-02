@@ -17,9 +17,10 @@ chain:
   profile-contract: "0xeeEA12518a25852242E7841cf8436141e57475Cf"
   old-profile-contract: "0xaCced5efB1762DfAF2587723c9dC07256fa4eb60"
   hold-contract: "0x5F802b43A38f5460BAB78f4793601c36eEF7ba7f"
-  gear-contract: "0x67e01A054Dbe23d45695F737a77768d4a842c4b0"
-  word-contract: "0x20261776b2b14b5eB5a86575fF2E6dfACf28C802"
-  aotv-contract: "0x6dcD80C50dB0Ad9C52b674Ab37322B6032F66153"
+  gear-contract: "0x3300424aeccb16Ad69f8D6ae98FcE013853F9A1d"
+  items-contract: "0x9DA639D634F42869976569E4f9175A55bD51cE50"
+  word-contract: "0x5208594C923039aFD6c95e1F90dE4dB1f57eEeA3"
+  aotv-contract: "0x5DdAa6715CEb3403BdE6BF2Cd4060D41149b02EB"
   realm-contract: "0xE124dD8443c1bF2045E1376f5fe3E277Dcd31c8a"
   bin-contract: "0x420Dc7D312719C041bb3fedc6e83Ce8dFd7789A3"
   skills-contract: "0x49C6D4e3dbcC751CA37672CF9F443cAB02278ee4"   # SkyProfile (progress per island deed)
