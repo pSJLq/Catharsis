@@ -859,9 +859,11 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
     }
 
     /**
-     * Cookie + browser client only: when the purse is below the live gas reserve, tell the page to open the
-     * official faucet once for this low-balance episode. Java clients and players without a Booster get nothing
-     * here. Declining or a failed claim changes nothing: the sponsor top-up in WalletService still refills the purse.
+     * Cookie + browser client only, and only as a last resort: the purse has effectively no STT (under the gas of
+     * one write at the 3M cap) AND the sponsor wallet cannot refill it (empty or short, a top-up just failed for lack
+     * of funds, or this purse's key left the server). While the sponsor can pay, the top-up in WalletService refills
+     * the purse and no window opens. One window per episode; the episode ends once the purse has gas again or the
+     * sponsor can pay again. Java clients and players without a Booster get nothing here.
      */
     private void faucetWindow(Player player, Profile profile, boolean buff, long now) {
         UUID id = player.getUniqueId();
@@ -872,11 +874,13 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
         Long last = faucetReadAt.get(id);
         if ((last == null || now - last > 10_000L) && faucetReading.add(id)) {
             faucetReadAt.put(id, now);
-            String wallet = profile.wallet;
             Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
                 try {
-                    // The reserve is read off the main thread: it may ask the node for the gas price.
-                    faucetSeen.put(id, new BigInteger[]{plugin.wallets().balanceWei(wallet), plugin.wallets().cookieGasReserve()});
+                    // Read off the main thread: balances and the gas price come from the node.
+                    BigInteger balance = plugin.wallets().balanceWei(profile.wallet);
+                    BigInteger empty = plugin.wallets().oneWriteFee();
+                    BigInteger covered = balance.compareTo(empty) >= 0 || plugin.wallets().sponsorCovers(profile) ? BigInteger.ONE : BigInteger.ZERO;
+                    faucetSeen.put(id, new BigInteger[]{balance, empty, covered});
                 } catch (Exception ignored) {
                     // keep the last value
                 } finally {
@@ -885,24 +889,27 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
             });
         }
         BigInteger[] seen = faucetSeen.get(id);
-        if (seen == null) {
+        if (seen == null || seen.length < 3) {
             return;
         }
-        if (seen[0].compareTo(seen[1]) >= 0) {
+        if (seen[0].compareTo(seen[1]) >= 0 || seen[2].signum() > 0) {
             faucetEpisode.remove(id);
             return;
         }
         if (faucetEpisode.add(id)) {
-            sendFaucetWindow(player, profile);
+            plugin.getLogger().info("Faucet window for " + player.getName() + ": purse has no gas and the sponsor cannot refill it.");
+            sendFaucetWindow(player, profile, false);
         }
     }
 
     /** Address marker in the chat text itself (UTF-8 the page can see). Hover alone is not reliable on Eagler. */
-    private void sendFaucetWindow(Player player, Profile profile) {
+    private void sendFaucetWindow(Player player, Profile profile, boolean dev) {
         String wallet = profile.wallet == null ? "" : profile.wallet.trim();
         player.sendMessage(Component.text("Faucet window. " + FAUCET_MARK + wallet, NamedTextColor.GRAY));
-        player.sendMessage(Component.text("A faucet window opened over the game. Press Send 1 STT there yourself. "
-                + "Closing it is fine: your Booster Cookie still tops up your gas.", NamedTextColor.GRAY));
+        player.sendMessage(Component.text(dev
+                ? "A faucet window opened over the game. Press Send 1 STT there yourself."
+                : "Your purse is out of STT and the gas sponsor is empty right now, so a faucet window opened over the game. "
+                        + "Press Send 1 STT there yourself.", NamedTextColor.GRAY));
     }
 
     void clearOutOfStt(Player player) {
@@ -963,7 +970,7 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
                 player.sendMessage(Component.text("[DEV] ", NamedTextColor.RED).append(Component.text("The faucet window only opens in the web client.", NamedTextColor.GRAY)));
                 return;
             }
-            sendFaucetWindow(player, profile);
+            sendFaucetWindow(player, profile, true);
         });
         view.set(22, Market.icon(Material.ARROW, "Close", NamedTextColor.GRAY, List.of()), c -> player.closeInventory());
         player.openInventory(view.getInventory());

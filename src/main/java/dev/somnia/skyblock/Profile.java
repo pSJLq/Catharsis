@@ -97,6 +97,8 @@ final class Profile {
     boolean starterMinion;
     boolean bossbarOff;
     boolean menuItemOff;
+    /** Settings: sell common farming and mining drops to the Merchant when the bag is almost full. Off by default. */
+    boolean autoSellJunk;
     /** Booster Cookie buff end (epoch ms); counts down offline too. */
     long cookieUntil;
     /** Fresh start: SkySkills is add-only, so XP/collections onchain at the reset are subtracted (chain - base). */

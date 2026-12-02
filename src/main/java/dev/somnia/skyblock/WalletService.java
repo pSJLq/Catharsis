@@ -2528,10 +2528,66 @@ final class WalletService {
                 plugin.getLogger().info("Gas sponsor: " + format(topUp) + " STT to " + from + " (Booster Cookie) " + hash);
                 return readBalance(from);
             } catch (Exception exception) {
+                String why = String.valueOf(exception.getMessage()).toLowerCase(Locale.ROOT);
+                if (why.contains("insufficient funds") || why.contains("insufficient balance")) {
+                    sponsorDryAt = System.currentTimeMillis();
+                    sponsorCheckAt = 0L;
+                }
                 plugin.getLogger().warning("Gas sponsor failed for " + from + ": " + exception.getMessage());
                 return balance;
             }
         }
+    }
+
+    /** Last time a top-up failed because the sponsor wallet had too little STT (ms). */
+    private volatile long sponsorDryAt;
+    private volatile long sponsorCheckAt;
+    private volatile boolean sponsorFunded = true;
+
+    /**
+     * True while the sponsor wallet can still pay a Booster top-up: an admin key is set, no top-up failed for lack of
+     * funds in the last minute, and its balance covers one refill to the gas reserve plus the transfer gas. The
+     * balance is read at most every 15 s. Blocking (it reads the chain): call it off the main thread.
+     */
+    boolean sponsorCanTopUp() {
+        long now = System.currentTimeMillis();
+        if (now - sponsorDryAt < 60_000L) {
+            return false;
+        }
+        if (now - sponsorCheckAt < 15_000L) {
+            return sponsorFunded;
+        }
+        Credentials admin = sponsorCredentials();
+        boolean funded;
+        if (admin == null) {
+            funded = false;
+        } else {
+            try {
+                BigInteger need = sponsorTopUpWei().max(cookieGasReserve()).add(GAS_CAP.multiply(maxFee()));
+                funded = readBalance(admin.getAddress()).compareTo(need) >= 0;
+            } catch (Exception exception) {
+                funded = sponsorFunded; // keep the last answer through a read error
+            }
+        }
+        sponsorFunded = funded;
+        sponsorCheckAt = now;
+        return funded;
+    }
+
+    /** True when the sponsor would refill this Booster purse now (it skips purses whose key left the server). */
+    boolean sponsorCovers(Profile profile) {
+        if (profile == null || profile.wallet == null || plugin.cookies() == null || !plugin.cookies().active(profile)) {
+            return false;
+        }
+        if (!plugin.getConfig().getBoolean("cookie.sponsor-exported-keys", false) && keyLeftServer(profile.wallet)) {
+            return false;
+        }
+        return sponsorCanTopUp();
+    }
+
+    /** Gas for one write at the 3M cap and the current max fee: a purse under this has effectively no STT. */
+    BigInteger oneWriteFee() {
+        return GAS_CAP.multiply(maxFee());
     }
 
     /** True when SkyKeys says this purse's key was exported (one cached chain read). */

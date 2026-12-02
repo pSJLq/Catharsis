@@ -209,6 +209,7 @@ final class Market implements Listener {
     }
 
     void start() {
+        plugin.getServer().getScheduler().runTaskTimer(plugin, this::autoSellTick, 40L, 20L);
         plugin.getServer().getScheduler().runTaskTimer(plugin, this::settleTick, 200L, 200L);
         plugin.getServer().getScheduler().runTaskTimer(plugin, this::expireBins, 400L, 200L);
     }
@@ -861,6 +862,142 @@ final class Market implements Listener {
         }
     }
 
+    // ---------- Auto-Sell Junk (Settings) ----------
+
+    /** Common farming and mining drops auto-sell takes, plain vanilla stacks only. Never custom or unique items. */
+    static final Set<String> JUNK = Set.of(
+            "minecraft:wheat", "minecraft:wheat_seeds", "minecraft:carrot", "minecraft:potato", "minecraft:pumpkin",
+            "minecraft:melon_slice", "minecraft:sugar_cane", "minecraft:cactus", "minecraft:cocoa_beans",
+            "minecraft:nether_wart", "minecraft:beetroot", "minecraft:melon_seeds", "minecraft:pumpkin_seeds",
+            "minecraft:cobblestone", "minecraft:bone", "minecraft:string", "minecraft:spider_eye");
+    /** Sell when this many bag slots or fewer are free. */
+    private static final int AUTO_SELL_FREE = 1;
+    private static final long AUTO_SELL_SUMMARY_MS = 60_000L;
+    private final Map<UUID, long[]> autoSold = new HashMap<>();
+    private final Map<UUID, Long> autoSoldTold = new HashMap<>();
+    private final Set<UUID> autoSelling = new HashSet<>();
+
+    private void autoSellTick() {
+        long now = System.currentTimeMillis();
+        for (Player player : plugin.getServer().getOnlinePlayers()) {
+            UUID id = player.getUniqueId();
+            Profile profile = plugin.profiles().get(id);
+            if (profile == null) {
+                continue;
+            }
+            long[] sold = autoSold.get(id);
+            if (sold != null && sold[0] > 0 && now - autoSoldTold.getOrDefault(id, 0L) >= AUTO_SELL_SUMMARY_MS) {
+                player.sendMessage(Component.text("Auto-Sell: ", NamedTextColor.GOLD)
+                        .append(Component.text(String.format(java.util.Locale.ROOT, "%,d", sold[0]) + " junk items sold for ", NamedTextColor.GRAY))
+                        .append(Component.text(String.format(java.util.Locale.ROOT, "%,d", sold[1]) + " coins", NamedTextColor.GOLD))
+                        .append(Component.text(". Settings turns it off.", NamedTextColor.GRAY)));
+                autoSold.remove(id);
+                autoSoldTold.put(id, now);
+            }
+            if (profile.autoSellJunk) {
+                autoSell(player, profile);
+            }
+        }
+    }
+
+    private void autoSell(Player player, Profile profile) {
+        UUID id = player.getUniqueId();
+        if (autoSelling.contains(id) || player.getGameMode() == org.bukkit.GameMode.CREATIVE || player.isDead()
+                || (plugin.auth() != null && !plugin.auth().authed(player))
+                || player.getOpenInventory().getTopInventory().getType() != org.bukkit.event.inventory.InventoryType.CRAFTING
+                || player.getItemOnCursor().getType() != Material.AIR) {
+            return;
+        }
+        if (plugin.words() != null && (!plugin.words().ready(player) || plugin.words().busy(player) || plugin.hold().offchain(player))) {
+            return;
+        }
+        if (plugin.wallets().shortOnGas(profile)) {
+            return;
+        }
+        ItemStack[] storage = player.getInventory().getStorageContents();
+        int free = 0;
+        for (int i = 0; i < storage.length; i++) {
+            if (i != SbMenu.STAR_SLOT && (storage[i] == null || storage[i].getType().isAir())) {
+                free++;
+            }
+        }
+        if (free > AUTO_SELL_FREE) {
+            return;
+        }
+        int cobbleKept = 0;
+        long coins = 0;
+        long items = 0;
+        boolean changed = false;
+        for (int i = 0; i < storage.length; i++) {
+            ItemStack stack = storage[i];
+            if (i == SbMenu.STAR_SLOT || stack == null || stack.getType().isAir() || SbMenu.isStar(plugin, stack)) {
+                continue;
+            }
+            String key = HoldItems.keyOf(stack, plugin);
+            if (key == null || !JUNK.contains(key) || HoldItems.unique(stack) || Items.isEnchanted(stack, plugin)
+                    || !key.equals(stack.getType().getKey().toString())) {
+                continue;
+            }
+            Product product = productOf(stack);
+            if (product == null || product.npc() <= 0) {
+                continue;
+            }
+            int qty = stack.getAmount();
+            if (key.equals(COBBLE_KEY) && cobbleKept == 0) {
+                // One cobblestone stays for the Voidstep Blade forge.
+                cobbleKept = 1;
+                qty -= 1;
+                if (qty <= 0) {
+                    continue;
+                }
+                ItemStack keep = stack.clone();
+                keep.setAmount(1);
+                storage[i] = keep;
+            } else {
+                storage[i] = null;
+            }
+            coins += (long) qty * product.npc();
+            items += qty;
+            changed = true;
+        }
+        if (!changed) {
+            return;
+        }
+        player.getInventory().setStorageContents(storage);
+        long paid = coins;
+        long count = items;
+        autoSelling.add(id);
+        java.util.function.Consumer<Boolean> pay = ok -> {
+            autoSelling.remove(id);
+            if (!ok) {
+                return; // the rolled-back write repaints the junk: nothing sold, nothing paid
+            }
+            Player online = plugin.getServer().getPlayer(id);
+            Profile back = plugin.profiles().get(id);
+            if (online != null) {
+                plugin.stats().addCoins(online, paid);
+            } else {
+                back.coins += paid;
+            }
+            plugin.profiles().save(back);
+            long[] sum = autoSold.computeIfAbsent(id, ignored -> new long[2]);
+            sum[0] += count;
+            sum[1] += paid;
+        };
+        if (plugin.words() != null) {
+            plugin.words().commitLocal(player, pay);
+        } else {
+            pay.accept(true);
+        }
+    }
+
+    @EventHandler
+    public void onAutoSellQuit(org.bukkit.event.player.PlayerQuitEvent event) {
+        UUID id = event.getPlayer().getUniqueId();
+        autoSold.remove(id);
+        autoSoldTold.remove(id);
+    }
+
     // ---------- Blacksmith (sinks) ----------
 
     void openShop(Player player) {
@@ -891,6 +1028,7 @@ final class Market implements Listener {
                 openShop(player);
             });
         }
+        voidstepSlot(player, view, profile, level);
         view.set(49, icon(Material.BOOK, "How gear works", NamedTextColor.YELLOW, List.of(
                 "Damage, Strength, Crit and Defense change every hit.",
                 "Barrow Blade: double damage to the undead.",
@@ -955,6 +1093,174 @@ final class Market implements Listener {
         });
         player.sendMessage(Component.text("Forged " + label(recipe.result()) + "!", NamedTextColor.GREEN));
         player.playSound(player.getLocation(), Sound.BLOCK_ANVIL_USE, 0.8f, 1f);
+    }
+
+    // ---------- Blacksmith: Voidstep Blade (final forge) ----------
+
+    /**
+     * The top of the Blacksmith line. Wiki shape (Aspect of the End, then the Aspect of the Void upgrade):
+     * 32 Enchanted Eye of Ender + 1 Enchanted Diamond, then 32 Null Ovoid, unlocked late (Enderman Slayer 6).
+     * Our items: 32 Enchanted Rotten Flesh for the enchanted mob material, 160 Diamond for the Enchanted Diamond,
+     * 32 Barrow Flesh for the slayer-boss drop, Combat 8 (one past the Champion's Blade), and the wiki sell value
+     * (56,000) as the forge fee. One cobblestone is spent by SkyWord3.craft, which mints the Aotv2 token.
+     */
+    static final long VOIDSTEP_COINS = 56_000L;
+    static final int VOIDSTEP_LEVEL = 8;
+    static final Map<String, Integer> VOIDSTEP_MATS = voidstepMats();
+    static final String COBBLE_KEY = "minecraft:cobblestone";
+    private static final int VOIDSTEP_SLOT = 25;
+    private final Set<UUID> voidForging = new HashSet<>();
+
+    private static Map<String, Integer> voidstepMats() {
+        Map<String, Integer> mats = new LinkedHashMap<>();
+        mats.put("skyblock:enchanted_rotten_flesh", 32);
+        mats.put("minecraft:diamond", 160);
+        mats.put("skyblock:revenant_flesh", 32);
+        return java.util.Collections.unmodifiableMap(mats);
+    }
+
+    private void voidstepSlot(Player player, View view, Profile profile, int level) {
+        ItemStack stack = new ItemStack(Material.NETHERITE_SWORD);
+        List<String> lore = new ArrayList<>();
+        lore.add("Damage: +120   Strength: +100");
+        lore.add("$Ability: Void Step  RIGHT CLICK");
+        lore.add("Blink 8 blocks ahead and gain +50");
+        lore.add("Speed for 3 seconds. Mana Cost: 45");
+        lore.add("~A numbered NFT on Somnia.");
+        lore.add("");
+        lore.add("!Cost");
+        lore.add((profile.coins >= VOIDSTEP_COINS ? "+" : "-") + String.format(java.util.Locale.ROOT, "%,d", VOIDSTEP_COINS) + " coins");
+        for (Map.Entry<String, Integer> mat : VOIDSTEP_MATS.entrySet()) {
+            int have = count(player, mat.getKey());
+            lore.add((have >= mat.getValue() ? "+" : "-") + mat.getValue() + "x " + label(mat.getKey()) + " (" + have + ")");
+        }
+        int cobble = count(player, COBBLE_KEY);
+        lore.add((cobble >= 1 ? "+" : "-") + "1x Cobblestone (" + cobble + ")");
+        lore.add((level >= VOIDSTEP_LEVEL ? "+" : "-") + "Requires Combat " + VOIDSTEP_LEVEL);
+        lore.add("!Click to forge");
+        decorate(stack, "Voidstep Blade", NamedTextColor.DARK_PURPLE, lore);
+        ItemMeta meta = stack.getItemMeta();
+        meta.setEnchantmentGlintOverride(true);
+        meta.addItemFlags(org.bukkit.inventory.ItemFlag.HIDE_ATTRIBUTES);
+        stack.setItemMeta(meta);
+        view.set(VOIDSTEP_SLOT, stack, click -> {
+            forgeVoidstep(player);
+            if (player.getOpenInventory().getTopInventory().getHolder() == view) {
+                openShop(player);
+            }
+        });
+    }
+
+    private void forgeVoidstep(Player player) {
+        if (!plugin.wordMode() || plugin.words() == null) {
+            player.sendMessage(Component.text("The Voidstep Blade forge is SOON on this server.", NamedTextColor.YELLOW));
+            return;
+        }
+        UUID id = player.getUniqueId();
+        Profile profile = plugin.profiles().get(id);
+        if (voidForging.contains(id)) {
+            player.sendMessage(Component.text("Your Voidstep Blade is already being forged.", NamedTextColor.YELLOW));
+            return;
+        }
+        if (plugin.hold().offchain(player)) {
+            player.sendMessage(Component.text("Creative mode does not sign crafts. /gamemode 0 restores the chain inventory.", NamedTextColor.RED));
+            return;
+        }
+        if (!plugin.words().ready(player)) {
+            player.sendMessage(Component.text("The chain inventory is still loading.", NamedTextColor.RED));
+            return;
+        }
+        if (plugin.words().busy(player)) {
+            player.sendMessage(Component.text("A signature is already in flight. Try again in a moment.", NamedTextColor.YELLOW));
+            return;
+        }
+        if (Stats.combatLevel(profile.combatXp) < VOIDSTEP_LEVEL) {
+            player.sendMessage(Component.text("You need Combat " + VOIDSTEP_LEVEL + ".", NamedTextColor.RED));
+            return;
+        }
+        for (Map.Entry<String, Integer> mat : VOIDSTEP_MATS.entrySet()) {
+            if (count(player, mat.getKey()) < mat.getValue()) {
+                player.sendMessage(Component.text("You need " + mat.getValue() + "x " + label(mat.getKey()) + ".", NamedTextColor.RED));
+                return;
+            }
+        }
+        if (count(player, COBBLE_KEY) < 1) {
+            player.sendMessage(Component.text("You need 1x Cobblestone: the forge signs it into the blade.", NamedTextColor.RED));
+            return;
+        }
+        if (player.getInventory().firstEmpty() < 0) {
+            player.sendMessage(Component.text("Free an inventory slot first.", NamedTextColor.RED));
+            return;
+        }
+        if (plugin.wallets().shortOnGas(profile)) {
+            player.sendMessage(Component.text("Not enough STT for gas, use /deposit.", NamedTextColor.RED));
+            return;
+        }
+        if (!plugin.stats().spendCoins(player, VOIDSTEP_COINS)) {
+            return;
+        }
+        for (Map.Entry<String, Integer> mat : VOIDSTEP_MATS.entrySet()) {
+            take(player, mat.getKey(), mat.getValue());
+        }
+        voidForging.add(id);
+        player.sendMessage(Component.text("Forging the Voidstep Blade: signing the materials, then the blade.", NamedTextColor.GRAY));
+        player.playSound(player.getLocation(), Sound.BLOCK_ANVIL_USE, 0.8f, 0.7f);
+        // Step 1: the materials leave the signed bag. A rolled-back write repaints them, so only the coins come back.
+        afterBag(player, ok -> {
+            if (!ok) {
+                voidForging.remove(id);
+                refundCoins(id, VOIDSTEP_COINS);
+                message(id, "Forge cancelled: the bag write did not land, your materials and coins stayed.");
+                return;
+            }
+            // Step 2: SkyWord3.craft turns one cobblestone into a new Voidstep Blade token.
+            signVoidstep(id, 0);
+        });
+    }
+
+    private void signVoidstep(UUID id, int attempt) {
+        Player online = plugin.getServer().getPlayer(id);
+        if (online != null && plugin.words().ready(online) && plugin.words().busy(online) && attempt < 30) {
+            plugin.getServer().getScheduler().runTaskLater(plugin, () -> signVoidstep(id, attempt + 1), 20L);
+            return;
+        }
+        boolean sent = online != null && plugin.words().ready(online) && plugin.words().forgeVoid(online, landed -> {
+            voidForging.remove(id);
+            if (landed) {
+                Player now = plugin.getServer().getPlayer(id);
+                if (now != null) {
+                    plugin.quests().hit(now, "forge_sword", 1);
+                    now.playSound(now.getLocation(), Sound.BLOCK_END_PORTAL_FRAME_FILL, 0.8f, 1f);
+                }
+                return;
+            }
+            refundVoidstep(id);
+        });
+        if (!sent) {
+            voidForging.remove(id);
+            refundVoidstep(id);
+        }
+    }
+
+    /** The materials were already burned but the blade was not signed: coins back, materials to the stash. */
+    private void refundVoidstep(UUID id) {
+        refundCoins(id, VOIDSTEP_COINS);
+        for (Map.Entry<String, Integer> mat : VOIDSTEP_MATS.entrySet()) {
+            stash(id, mat.getKey(), mat.getValue());
+        }
+        plugin.getLogger().warning("Voidstep forge for " + id + " did not sign the blade; coins refunded, materials stashed.");
+        message(id, "The blade was not signed. Your coins are back and the materials wait in your stash. /bz claim");
+    }
+
+    private void refundCoins(UUID id, long coins) {
+        Player online = plugin.getServer().getPlayer(id);
+        Profile back = plugin.profiles().get(id);
+        if (online != null) {
+            plugin.stats().addCoins(online, coins);
+        } else {
+            back.coins += coins;
+        }
+        plugin.profiles().save(back);
     }
 
     // ---------- Bazaar ----------

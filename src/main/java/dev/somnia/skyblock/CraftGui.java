@@ -42,7 +42,7 @@ import java.util.UUID;
  * Click or shift-click the result to craft. Closing returns leftover grid items to the
  * bag (drops them if it is full). Bag writes go through SkyWord2 after the grid is clear
  * or the window closes. Slot 9 (the menu star) is never an ingredient or a landing slot.
- * One plain cobblestone still signs the Voidstep Blade.
+ * In /dev mode one plain cobblestone still signs the Voidstep Blade (test shortcut); players forge it at the Blacksmith.
  */
 final class CraftGui implements Listener {
     static final int[] GRID = {10, 11, 12, 19, 20, 21, 28, 29, 30};
@@ -139,7 +139,7 @@ final class CraftGui implements Listener {
     private void refresh(Player player, View view) {
         stripDisplay(player);
         boolean valid;
-        if (voidCraft(view)) {
+        if (voidCraft(player, view)) {
             valid = true;
             view.inventory.setItem(RESULT, markDisplay(plugin.words().voidResult()));
         } else {
@@ -193,8 +193,8 @@ final class CraftGui implements Listener {
         return matrix;
     }
 
-    private boolean voidCraft(View view) {
-        if (plugin.words() == null) {
+    private boolean voidCraft(Player player, View view) {
+        if (plugin.words() == null || !plugin.words().devCraft(player)) {
             return false;
         }
         int n = 0;
@@ -522,7 +522,7 @@ final class CraftGui implements Listener {
             player.sendMessage(Component.text("A signature is already in flight.", NamedTextColor.YELLOW));
             return;
         }
-        if (voidCraft(view)) {
+        if (voidCraft(player, view)) {
             view.dirty = true;
             view.locked = true;
             giveBack(player, view);

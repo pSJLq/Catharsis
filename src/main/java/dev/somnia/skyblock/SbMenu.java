@@ -578,7 +578,7 @@ final class SbMenu implements Listener, CommandExecutor {
         view.set(51, plugin.cookies().menuIcon(player), c -> plugin.cookies().open(player));
         view.set(52, plugin.cookies().sellIcon(player), c -> plugin.cookies().menuSell(player));
         view.set(50, icon(Material.REDSTONE_TORCH, plain("Settings", NamedTextColor.GREEN), List.of(
-                plain("Toggle the objective bar and", NamedTextColor.GRAY), plain("the menu star.", NamedTextColor.GRAY),
+                plain("Toggle the objective bar, the", NamedTextColor.GRAY), plain("menu star and auto-sell.", NamedTextColor.GRAY),
                 Component.empty(), click("Click to open!"))), c -> openSettings(player));
         player.openInventory(view.inventory);
     }
@@ -1575,6 +1575,15 @@ final class SbMenu implements Listener, CommandExecutor {
                     profile.menuItemOff = !profile.menuItemOff;
                     plugin.profiles().save(profile);
                     give(player);
+                    openSettings(player);
+                });
+        view.set(22, icon(profile.autoSellJunk ? Material.LIME_DYE : Material.GRAY_DYE, plain("Auto-Sell Junk", NamedTextColor.GREEN), List.of(
+                plain("When your inventory is almost full,", NamedTextColor.GRAY), plain("crops, seeds, cobblestone, bones,", NamedTextColor.GRAY),
+                plain("string and spider eyes go to the", NamedTextColor.GRAY), plain("Merchant at the normal sell price.", NamedTextColor.GRAY),
+                plain("One cobblestone is always kept.", NamedTextColor.DARK_GRAY), plain("Custom and unique items are never sold.", NamedTextColor.DARK_GRAY), Component.empty(),
+                profile.autoSellJunk ? plain("ENABLED", NamedTextColor.GREEN) : plain("DISABLED", NamedTextColor.RED), click("Click to toggle!"))), c -> {
+                    profile.autoSellJunk = !profile.autoSellJunk;
+                    plugin.profiles().save(profile);
                     openSettings(player);
                 });
         footer(view, player, () -> openMain(player));

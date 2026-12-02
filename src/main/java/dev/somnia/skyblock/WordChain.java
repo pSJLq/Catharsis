@@ -186,8 +186,69 @@ final class WordChain implements Listener {
         }
     }
 
+    /**
+     * Unique items (SkyGear tokens) a player dropped. SkyWord3 cannot burn a SkyGear token, so a dropped one stays
+     * owned and locked on chain and the login orphan scan used to put it back. A drop is final: once the bag write
+     * without it lands, its serial is listed here (words/dropped-gear.yml, per purse) and login never restores it.
+     */
+    private final Map<String, Set<Long>> droppedGear = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private java.io.File droppedFile() {
+        return new java.io.File(plugin.getDataFolder(), "words/dropped-gear.yml");
+    }
+
+    private void loadDropped() {
+        java.io.File file = droppedFile();
+        if (!file.isFile()) {
+            return;
+        }
+        org.bukkit.configuration.file.YamlConfiguration yaml = org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(file);
+        int n = 0;
+        for (String wallet : yaml.getKeys(false)) {
+            Set<Long> set = java.util.concurrent.ConcurrentHashMap.newKeySet();
+            for (Long serial : yaml.getLongList(wallet)) {
+                set.add(serial);
+                n++;
+            }
+            droppedGear.put(wallet.toLowerCase(java.util.Locale.ROOT), set);
+        }
+        plugin.getLogger().info("Dropped unique items loaded: " + n);
+    }
+
+    private synchronized void saveDropped() {
+        org.bukkit.configuration.file.YamlConfiguration yaml = new org.bukkit.configuration.file.YamlConfiguration();
+        for (Map.Entry<String, Set<Long>> entry : droppedGear.entrySet()) {
+            if (!entry.getValue().isEmpty()) {
+                yaml.set(entry.getKey(), new ArrayList<>(entry.getValue()));
+            }
+        }
+        java.io.File file = droppedFile();
+        java.io.File tmp = new java.io.File(file.getPath() + ".tmp");
+        try {
+            file.getParentFile().mkdirs();
+            yaml.save(tmp);
+            java.nio.file.Files.move(tmp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (java.io.IOException exception) {
+            plugin.getLogger().warning("Could not save " + file + ": " + exception.getMessage());
+        }
+    }
+
+    private void markDropped(String wallet, long serial) {
+        if (wallet == null || wallet.isBlank() || serial <= 0) {
+            return;
+        }
+        droppedGear.computeIfAbsent(wallet.toLowerCase(java.util.Locale.ROOT), ignored -> java.util.concurrent.ConcurrentHashMap.newKeySet()).add(serial);
+        saveDropped();
+    }
+
+    private boolean wasDropped(String wallet, long serial) {
+        Set<Long> set = wallet == null ? null : droppedGear.get(wallet.toLowerCase(java.util.Locale.ROOT));
+        return set != null && set.contains(serial);
+    }
+
     void start() {
         loadPlaced();
+        loadDropped();
         plugin.getServer().getScheduler().runTaskTimerAsynchronously(plugin, this::savePlaced, 20L * 300, 20L * 300);
         plugin.getServer().getScheduler().runTaskTimer(plugin, this::tickMana, 20L, 20L);
         NamespacedKey key = recipeKey();
@@ -259,7 +320,7 @@ final class WordChain implements Listener {
                 }
                 if (plugin.wallets().nftBalance(gear, wallet) > placed.size()) {
                     for (long serial : plugin.wallets().lockedSerials(gear, wallet, ORPHAN_SCAN)) {
-                        if (placed.contains(serial)) {
+                        if (placed.contains(serial) || wasDropped(wallet, serial)) {
                             continue;
                         }
                         int item = plugin.wallets().gearItem(serial);
@@ -291,7 +352,27 @@ final class WordChain implements Listener {
         return out;
     }
 
+    /** Waiting callbacks for a Blacksmith blade craft: true once the blade is signed, false if it was not. */
+    private final Map<UUID, java.util.function.Consumer<Boolean>> craftHooks = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** The one-cobblestone sign is a /dev test shortcut now; players forge the blade at the Blacksmith. */
+    boolean devCraft(Player player) {
+        return plugin.auth() != null && plugin.auth().isDev(player);
+    }
+
     boolean craftVoid(Player player) {
+        if (!devCraft(player)) {
+            tell(player, "The Voidstep Blade is forged at the Blacksmith in the Hub.", NamedTextColor.YELLOW);
+            return false;
+        }
+        return forgeVoid(player, null);
+    }
+
+    /**
+     * Signs SkyWord3.craft: one cobblestone in the bag becomes a new Voidstep Blade. {@code done} (may be null) runs
+     * once when the craft landed (true) or failed (false). Returns false when nothing was sent (done is not run).
+     */
+    boolean forgeVoid(Player player, java.util.function.Consumer<Boolean> done) {
         if (plugin.hold().offchain(player)) {
             tell(player, "Creative mode does not sign crafts. /gamemode 0 restores the chain inventory.", NamedTextColor.RED);
             return false;
@@ -318,6 +399,9 @@ final class WordChain implements Listener {
             return false;
         }
         seat.bagBusy = true;
+        if (done != null) {
+            craftHooks.put(player.getUniqueId(), done);
+        }
         BigInteger[] preview = base;
         int left = have - 1;
         preview[from] = left <= 0 ? ZERO : stackWord(COBBLE, left);
@@ -657,6 +741,27 @@ final class WordChain implements Listener {
             return;
         }
         swallow(event);
+        Long gear = gearSerial(dropped);
+        if (gear != null) {
+            // A unique item is destroyed for good: once the bag write without it lands, login stops restoring it.
+            Profile owner = plugin.profiles().get(player.getUniqueId());
+            String wallet = owner == null ? null : owner.wallet;
+            long serial = gear;
+            String name = dropped.hasItemMeta() && dropped.getItemMeta().hasDisplayName()
+                    ? net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(dropped.getItemMeta().displayName())
+                    : "That item";
+            UUID id = player.getUniqueId();
+            commitLocal(player, ok -> {
+                Player online = plugin.getServer().getPlayer(id);
+                if (ok) {
+                    markDropped(wallet, serial);
+                    if (online != null) {
+                        tell(online, name + " was dropped and is gone.", NamedTextColor.GRAY);
+                    }
+                }
+            });
+            return;
+        }
         trust(player);
         schedule(player);
     }
@@ -712,9 +817,13 @@ final class WordChain implements Listener {
         seat.castTick = tick;
         Hop hop = new Hop(player.getLocation().clone(), dest, slot);
         seat.combat = spent(seat);
+        // Wiki Instant Transmission: the blink stops the player's momentum, then +50 Speed (the stat) for 3 s.
         player.teleport(dest);
+        player.setVelocity(new org.bukkit.util.Vector(0, 0, 0));
         player.setFallDistance(0);
-        player.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, 60, 1, false, true, true));
+        if (plugin.stats() != null) {
+            plugin.stats().voidStepSpeed(player);
+        }
         if (plugin.stats() != null) {
             plugin.stats().chainMana(player, manaNow(seat), MAX_MANA);
             plugin.stats().flash(player, Component.text("-" + MANA_COST + " Mana (", NamedTextColor.AQUA)
@@ -740,7 +849,8 @@ final class WordChain implements Listener {
         if (!(event.getInventory() instanceof CraftingInventory inventory)) {
             return;
         }
-        if (inventory.getLocation() == null || !plainCobbleCraft(inventory)) {
+        if (inventory.getLocation() == null || !plainCobbleCraft(inventory)
+                || !(event.getView().getPlayer() instanceof Player crafter) || !devCraft(crafter)) {
             inventory.setResult(null);
             return;
         }
@@ -2836,6 +2946,14 @@ final class WordChain implements Listener {
     }
 
     private void finishCraft(UUID id, int from, int to, int have, TransactionReceipt receipt, Exception error) {
+        java.util.function.Consumer<Boolean> hook = craftHooks.remove(id);
+        if (hook != null) {
+            try {
+                hook.accept(error == null && receipt != null);
+            } catch (RuntimeException exception) {
+                plugin.getLogger().warning("Blade craft hook failed: " + exception);
+            }
+        }
         Seat seat = seats.get(id);
         if (seat == null) {
             return;
@@ -2974,6 +3092,9 @@ final class WordChain implements Listener {
             player.teleport(settle);
             player.setFallDistance(0);
             player.removePotionEffect(PotionEffectType.SPEED);
+            if (plugin.stats() != null) {
+                plugin.stats().clearSpeedBoost(player);
+            }
         } else if (player == null && settle != null) {
             seat.snapBack = settle;
         }
@@ -3011,6 +3132,9 @@ final class WordChain implements Listener {
                     online.setFallDistance(0);
                 }
                 online.removePotionEffect(PotionEffectType.SPEED);
+                if (plugin.stats() != null) {
+                    plugin.stats().clearSpeedBoost(online);
+                }
                 if (current != null) {
                     reapplySpeed(online, current.combat);
                 }
@@ -3102,17 +3226,13 @@ final class WordChain implements Listener {
         if (seat.snapBack != null) {
             player.teleport(seat.snapBack);
             player.removePotionEffect(PotionEffectType.SPEED);
+            if (plugin.stats() != null) {
+                plugin.stats().clearSpeedBoost(player);
+            }
             seat.snapBack = null;
         }
         plugin.hold().releaseChain(player);
-        long until = seat.combat.shiftRight(128).and(MASK64).longValue();
-        long now = System.currentTimeMillis() / 1000L;
-        if (until > now) {
-            int ticks = (int) Math.min(60, (until - now) * 20L);
-            if (ticks > 0) {
-                player.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, ticks, 1, false, true, true));
-            }
-        }
+        reapplySpeed(player, seat.combat);
         tell(player, fromCreative
                 ? "Survival. This inventory is the chain again."
                 : "This inventory is the chain. Breaks and teleports happen now and roll back if the signature fails.", NamedTextColor.GREEN);
@@ -4060,9 +4180,8 @@ final class WordChain implements Listener {
         if (until <= now) {
             return;
         }
-        int ticks = (int) Math.min(60, (until - now) * 20L);
-        if (ticks > 0) {
-            player.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, ticks, 1, false, true, true));
+        if (plugin.stats() != null) {
+            plugin.stats().setSpeedBoost(player, Math.min(until, now + 3L) * 1000L);
         }
     }
 

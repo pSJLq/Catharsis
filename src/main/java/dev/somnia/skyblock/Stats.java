@@ -67,6 +67,18 @@ final class Stats implements Listener {
     private final Map<UUID, Long> chainManaAt = new HashMap<>();
     private final Map<UUID, Component> flash = new HashMap<>();
     private final Map<UUID, Long> flashUntil = new HashMap<>();
+    /** Voidstep Blade Void Step: +50 Speed until this time (ms). The bonus does not stack, its duration does. */
+    private final Map<UUID, Long> speedBoostUntil = new HashMap<>();
+
+    /** Base Speed on the wiki stat table. */
+    static final int BASE_SPEED = 100;
+    /** Wiki default Speed cap. */
+    static final int SPEED_CAP = 400;
+    /** Void Step (Aspect of the Void on the wiki): +50 Speed for 3 seconds. */
+    static final int VOID_STEP_SPEED = 50;
+    static final long VOID_STEP_MS = 3000L;
+    /** Vanilla walk speed at 100 Speed. */
+    static final float BASE_WALK = 0.2f;
 
     Stats(SomniaSkyblockPlugin plugin) {
         this.plugin = plugin;
@@ -127,7 +139,12 @@ final class Stats implements Listener {
             damage += Gear.vanillaDamage(plugin, hand);
             strength += Gear.vanillaStrength(plugin, hand);
         }
-        return new Sheet(health, defense, strength, critChance, critDamage, damage, weapon, intelligence, 100);
+        int speed = BASE_SPEED;
+        Long boost = speedBoostUntil.get(player.getUniqueId());
+        if (boost != null && boost > System.currentTimeMillis()) {
+            speed += VOID_STEP_SPEED;
+        }
+        return new Sheet(health, defense, strength, critChance, critDamage, damage, weapon, intelligence, clampSpeed(speed));
     }
 
     /**
@@ -147,6 +164,86 @@ final class Stats implements Listener {
             base *= Gear.undeadMultiplier(sheet.weapon());
         }
         return new Hit(Math.max(1, Math.floor(base * scale)), crit);
+    }
+
+    static int clampSpeed(int speed) {
+        return Math.max(1, Math.min(SPEED_CAP, speed));
+    }
+
+    /** Speed to walk speed: 100 Speed = vanilla 0.2, linear, capped at 400 Speed (0.8). */
+    static float walkFor(int speed) {
+        return (float) (BASE_WALK * clampSpeed(speed) / 100.0);
+    }
+
+    /** Puts the Speed stat on the player's walk speed now (Java and web clients both follow the walk speed). */
+    void applySpeed(Player player) {
+        if (player == null || !player.isOnline()) {
+            return;
+        }
+        float walk = walkFor(sheet(player).speed());
+        if (Math.abs(player.getWalkSpeed() - walk) > 0.0001f) {
+            player.setWalkSpeed(walk);
+        }
+    }
+
+    /** Void Step cast: +50 Speed; casting again adds 3 more seconds to what is left. */
+    void voidStepSpeed(Player player) {
+        long now = System.currentTimeMillis();
+        UUID id = player.getUniqueId();
+        long until = Math.max(now, speedBoostUntil.getOrDefault(id, 0L)) + VOID_STEP_MS;
+        speedBoostUntil.put(id, until);
+        applySpeed(player);
+        expireLater(player, until - now);
+    }
+
+    /** The chain's speed window (after a reload or a rolled-back cast) replaces the local one. */
+    void setSpeedBoost(Player player, long untilMs) {
+        long now = System.currentTimeMillis();
+        if (untilMs <= now) {
+            clearSpeedBoost(player);
+            return;
+        }
+        speedBoostUntil.put(player.getUniqueId(), Math.min(untilMs, now + VOID_STEP_MS));
+        applySpeed(player);
+        expireLater(player, untilMs - now);
+    }
+
+    void clearSpeedBoost(Player player) {
+        if (player == null) {
+            return;
+        }
+        speedBoostUntil.remove(player.getUniqueId());
+        applySpeed(player);
+    }
+
+    private void expireLater(Player player, long ms) {
+        UUID id = player.getUniqueId();
+        long ticks = Math.max(1L, (ms + 49L) / 50L + 1L);
+        plugin.getServer().getScheduler().runTaskLater(plugin, () -> {
+            Long until = speedBoostUntil.get(id);
+            if (until != null && until <= System.currentTimeMillis()) {
+                speedBoostUntil.remove(id);
+            }
+            Player online = plugin.getServer().getPlayer(id);
+            if (online != null) {
+                applySpeed(online);
+            }
+        }, ticks);
+    }
+
+    @EventHandler
+    public void onSpeedDeath(org.bukkit.event.entity.PlayerDeathEvent event) {
+        clearSpeedBoost(event.getEntity());
+    }
+
+    @EventHandler
+    public void onSpeedRespawn(org.bukkit.event.player.PlayerRespawnEvent event) {
+        clearSpeedBoost(event.getPlayer());
+    }
+
+    @EventHandler
+    public void onSpeedWorld(org.bukkit.event.player.PlayerChangedWorldEvent event) {
+        clearSpeedBoost(event.getPlayer());
     }
 
     /** Warrior (Combat perk): +4% damage to mobs per level 1-50, +1% per level 51-60. */
@@ -309,6 +406,9 @@ final class Stats implements Listener {
         flash.remove(gone);
         flashUntil.remove(gone);
         plugin.sidebar().forget(gone);
+        speedBoostUntil.remove(gone);
+        // The saved player file keeps vanilla walk speed; the stat is put back on the next login tick.
+        event.getPlayer().setWalkSpeed(BASE_WALK);
     }
 
     private void damage(Player player, double amount, String source) {
@@ -368,6 +468,7 @@ final class Stats implements Listener {
         profile.coins -= lost;
         plugin.profiles().save(profile);
         heal(player);
+        clearSpeedBoost(player);
         player.setFireTicks(0);
         player.setFallDistance(0);
         player.playSound(player.getLocation(), Sound.ENTITY_PLAYER_DEATH, 1f, 1f);
@@ -545,12 +646,12 @@ final class Stats implements Listener {
             if (ticks % 4 == 1) {
                 discoverStats(player, sheet);
             }
+            // Speed works like the menu says: 100 = vanilla walk speed (0.2), checked every half second.
+            float walk = walkFor(sheet.speed());
+            if (Math.abs(player.getWalkSpeed() - walk) > 0.0001f) {
+                player.setWalkSpeed(walk);
+            }
             if (ticks % 4 == 2) {
-                // Speed works like the menu says: 100 = vanilla walk speed (0.2).
-                float walk = (float) Math.max(0.05, Math.min(1.0, 0.2 * sheet.speed() / 100.0));
-                if (Math.abs(player.getWalkSpeed() - walk) > 0.0001f) {
-                    player.setWalkSpeed(walk);
-                }
                 // Tab list: [SkyBlock Level] name. Name is red in /dev, gold with a Booster, otherwise white.
                 refreshListName(player);
             }
