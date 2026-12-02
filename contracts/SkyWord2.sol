@@ -178,6 +178,40 @@ contract SkyWord2 is Attested {
         }
     }
 
+    /// Packed write of one or two plain fungible slots. Calldata is 36 bytes (selector + one
+    /// bytes32) instead of 196/260 for write(uint8[],uint256[]), which matters on Somnia (160 gas/byte).
+    /// Layout (big-endian): byte 0 = n (1 or 2); byte 1 = slot0; bytes 2-7 = word0 as uint48
+    /// (item in bits 0-31, count in 32-47); if n==2, byte 8 = slot1 and bytes 9-14 = word1 as uint48.
+    /// Remaining bytes must be zero. Collection/serial bits are rejected (use write() for those).
+    function writePacked(bytes32 packed) external guarded {
+        uint256 p = uint256(packed);
+        uint256 n = p >> 248;
+        require(n == 1 || n == 2);
+        if (n == 1) {
+            require(p & ((uint256(1) << 192) - 1) == 0);
+        } else {
+            require(p & ((uint256(1) << 136) - 1) == 0);
+        }
+        uint8 slot0 = uint8(p >> 240);
+        uint256 word0 = uint256(uint48(p >> 192));
+        _writePlain(slot0, word0);
+        if (n == 2) {
+            uint8 slot1 = uint8(p >> 184);
+            uint256 word1 = uint256(uint48(p >> 136));
+            require(slot0 != slot1);
+            _writePlain(slot1, word1);
+        }
+    }
+
+    function _writePlain(uint8 slot, uint256 word) private {
+        require(slot < BAG);
+        if (slot == STAR && word != 0) revert StarSlot();
+        require(word >> 64 == 0);
+        _clear(msg.sender, bag[msg.sender][slot], slot);
+        bag[msg.sender][slot] = 0;
+        _put(msg.sender, slot, word);
+    }
+
     function craft(uint8 fromSlot, uint8 toSlot) external attested {
         require(fromSlot < BAG && toSlot < BAG);
         if (toSlot == STAR) revert StarSlot();

@@ -20,6 +20,7 @@ import org.web3j.abi.datatypes.Utf8String;
 import org.web3j.abi.datatypes.generated.Uint16;
 import org.web3j.abi.datatypes.generated.Uint256;
 import org.web3j.abi.datatypes.generated.Uint32;
+import org.web3j.abi.datatypes.generated.Bytes32;
 import org.web3j.abi.datatypes.generated.Uint8;
 import org.web3j.crypto.Credentials;
 import org.web3j.crypto.ECKeyPair;
@@ -621,27 +622,17 @@ final class WalletService {
     }
 
     TransactionReceipt writeWords(Profile profile, int[] slots, BigInteger[] words) throws Exception {
-        Function function = new Function(
-                "write",
-                List.of(words8(slots), wordsBig(words)),
-                Collections.emptyList()
-        );
-        // write() sets slots to absolute values, so a resend is safe: retry with a fresh nonce before the caller rolls back.
-        return sendPackedRetry(profile, wordContract(), FunctionEncoder.encode(function));
+        // write()/writePacked set slots to absolute values, so a resend is safe: retry with a fresh nonce before the caller rolls back.
+        return sendPackedRetry(profile, wordContract(), encodeBagWrite(slots, words));
     }
 
     /**
-     * Pipelined bag write: signs and broadcasts SkyWord.write(slots, words) and returns the hash without waiting.
+     * Pipelined bag write: signs and broadcasts SkyWord2.write or writePacked and returns the hash without waiting.
      * Nothing is retried once the node has accepted the tx; a send the node refused (nonce, underpriced, timeout)
-     * is repeated up to 3 times, which is safe because write() sets absolute values and the caller serialises sends.
+     * is repeated up to 3 times, which is safe because those functions set absolute values and the caller serialises sends.
      */
     String submitWords(Profile profile, int[] slots, BigInteger[] words) throws Exception {
-        Function function = new Function(
-                "write",
-                List.of(words8(slots), wordsBig(words)),
-                Collections.emptyList()
-        );
-        String data = FunctionEncoder.encode(function);
+        String data = encodeBagWrite(slots, words);
         Exception last = null;
         for (int attempt = 1; attempt <= 3; attempt++) {
             try {
@@ -1211,6 +1202,54 @@ final class WalletService {
             words[i] = new BigInteger(1, Arrays.copyOfRange(data, start, start + 32));
         }
         return words;
+    }
+
+
+    /** Plain fungible 1- or 2-slot layouts go to writePacked (36-byte calldata). NFT/serial or larger diffs keep write(). */
+    private static String encodeBagWrite(int[] slots, BigInteger[] words) {
+        if (canWritePacked(slots, words)) {
+            return FunctionEncoder.encode(new Function(
+                    "writePacked",
+                    List.of(new Bytes32(packPlain(slots, words))),
+                    Collections.emptyList()));
+        }
+        return FunctionEncoder.encode(new Function(
+                "write",
+                List.of(words8(slots), wordsBig(words)),
+                Collections.emptyList()));
+    }
+
+    private static boolean canWritePacked(int[] slots, BigInteger[] words) {
+        if (slots == null || words == null || slots.length != words.length || slots.length < 1 || slots.length > 2) {
+            return false;
+        }
+        BigInteger maxPlain = BigInteger.ONE.shiftLeft(48);
+        for (int i = 0; i < slots.length; i++) {
+            if (slots[i] < 0 || slots[i] > 255) {
+                return false;
+            }
+            BigInteger word = words[i] == null ? BigInteger.ZERO : words[i];
+            if (word.signum() < 0 || word.compareTo(maxPlain) >= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static byte[] packPlain(int[] slots, BigInteger[] words) {
+        byte[] out = new byte[32];
+        out[0] = (byte) slots.length;
+        int cursor = 1;
+        for (int i = 0; i < slots.length; i++) {
+            out[cursor] = (byte) slots[i];
+            byte[] raw = (words[i] == null ? BigInteger.ZERO : words[i]).toByteArray();
+            int take = Math.min(6, raw.length);
+            // BigInteger.toByteArray is big-endian and may include a leading sign byte.
+            int src = raw.length - take;
+            System.arraycopy(raw, src, out, cursor + 1 + (6 - take), take);
+            cursor += 7;
+        }
+        return out;
     }
 
     private static DynamicArray<Uint256> wordsBig(BigInteger[] values) {
