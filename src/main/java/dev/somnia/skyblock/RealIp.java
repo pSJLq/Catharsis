@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
@@ -154,6 +155,49 @@ final class RealIp implements Listener {
     static boolean isEagler(SocketAddress raw) {
         return raw instanceof InetSocketAddress socket && socket.getAddress() != null
                 && EAGLER_SOCKETS.containsKey(key(socket));
+    }
+
+    /**
+     * True when this online player is on the Eagler / web client, not a Java install.
+     * The socket map in isEagler(SocketAddress) is keyed by the WebSocket peer (loopback when Caddy
+     * proxies), but Paper's player.getAddress() is the forwarded client IP, so that map misses
+     * proxied browser sessions. EaglerXServerAPI.getPlayerByUUID is the reliable signal; the
+     * client brand (starts with "eagler") is a backup. Trusted-proxy / X-Real-IP handling is unchanged.
+     */
+    static boolean isEagler(Player player) {
+        if (player == null) {
+            return false;
+        }
+        if (eaglerApiKnows(player.getUniqueId())) {
+            return true;
+        }
+        String brand = player.getClientBrandName();
+        if (brand != null && brand.toLowerCase(Locale.ROOT).startsWith("eagler")) {
+            return true;
+        }
+        return isEagler(player.getAddress());
+    }
+
+    /** Non-null EaglerXServer backend player for this UUID means they connected through Eagler. */
+    private static boolean eaglerApiKnows(UUID id) {
+        if (id == null) {
+            return false;
+        }
+        try {
+            Plugin eagler = org.bukkit.Bukkit.getPluginManager().getPlugin("EaglercraftXServer");
+            if (eagler == null || !eagler.isEnabled()) {
+                return false;
+            }
+            ClassLoader cl = eagler.getClass().getClassLoader();
+            Class<?> apiCls = Class.forName("net.lax1dude.eaglercraft.backend.server.api.bukkit.EaglerXServerAPI", true, cl);
+            Object api = apiCls.getMethod("instance").invoke(null);
+            if (api == null) {
+                return false;
+            }
+            return api.getClass().getMethod("getPlayerByUUID", UUID.class).invoke(api, id) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static String of(InetSocketAddress socket) {

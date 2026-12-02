@@ -866,7 +866,7 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
     private void faucetWindow(Player player, Profile profile, boolean buff, long now) {
         UUID id = player.getUniqueId();
         if (!buff || profile == null || profile.wallet == null || profile.wallet.isBlank()
-                || !plugin.wallets().canSign(profile) || !RealIp.isEagler(player.getAddress())) {
+                || !plugin.wallets().canSign(profile) || !RealIp.isEagler(player)) {
             return;
         }
         Long last = faucetReadAt.get(id);
@@ -959,7 +959,7 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
         });
         view.set(24, Market.icon(Material.WATER_BUCKET, "Show the faucet window", NamedTextColor.AQUA, List.of(
                 "Web client only: opens the faucet window", "in your browser. You press Send yourself.", "~Sends nothing, spends nothing.", "!Click to show")), c -> {
-            if (!RealIp.isEagler(player.getAddress())) {
+            if (!RealIp.isEagler(player)) {
                 player.sendMessage(Component.text("[DEV] ", NamedTextColor.RED).append(Component.text("The faucet window only opens in the web client.", NamedTextColor.GRAY)));
                 return;
             }
