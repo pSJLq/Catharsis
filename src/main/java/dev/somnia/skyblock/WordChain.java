@@ -220,9 +220,11 @@ final class WordChain implements Listener {
         plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
             BigInteger[] words;
             BigInteger combat;
+            List<BigInteger> orphans;
             try {
                 words = plugin.wallets().wordsOf(profile.wallet);
                 combat = plugin.wallets().combatOf(profile.wallet);
+                orphans = orphanWords(profile.wallet, words);
                 try {
                     plugin.wallets().balanceWei(profile.wallet);
                 } catch (Exception ignored) {
@@ -232,8 +234,61 @@ final class WordChain implements Listener {
                 plugin.getServer().getScheduler().runTask(plugin, () -> loginFailed(player, fromCreative, exception));
                 return;
             }
-            plugin.getServer().getScheduler().runTask(plugin, () -> loginLanded(player, fromCreative, words, combat));
+            plugin.getServer().getScheduler().runTask(plugin, () -> loginLanded(player, fromCreative, words, combat, orphans));
         });
+    }
+
+    /** Most serials one login scans for owned NFTs that are missing from the bag (only when the counts disagree). */
+    private static final int ORPHAN_SCAN = 4096;
+
+    /**
+     * The game follows the chain: SkyGear tokens and Voidstep Blades that the purse owns and that are still locked
+     * in the game, but sit in no bag slot (for example after an earlier login dropped them), come back on login.
+     * Scans serials only when the purse holds more of a collection than the bag shows.
+     */
+    private List<BigInteger> orphanWords(String wallet, BigInteger[] words) {
+        List<BigInteger> out = new ArrayList<>();
+        try {
+            String gear = plugin.wallets().gearContract();
+            if (gear != null && gear.length() >= 42) {
+                Set<Long> placed = new HashSet<>();
+                for (BigInteger word : words) {
+                    if (isGear(word) && serial(word) > 0) {
+                        placed.add(serial(word));
+                    }
+                }
+                if (plugin.wallets().nftBalance(gear, wallet) > placed.size()) {
+                    for (long serial : plugin.wallets().lockedSerials(gear, wallet, ORPHAN_SCAN)) {
+                        if (placed.contains(serial)) {
+                            continue;
+                        }
+                        int item = plugin.wallets().gearItem(serial);
+                        if (item != 0) {
+                            out.add(gearWord(serial, item));
+                        }
+                    }
+                }
+            }
+            String aotv = plugin.wallets().aotvContract();
+            if (aotv != null && aotv.length() >= 42) {
+                Set<Long> placed = new HashSet<>();
+                for (BigInteger word : words) {
+                    if (isAotv(word)) {
+                        placed.add(serial(word));
+                    }
+                }
+                if (plugin.wallets().nftBalance(aotv, wallet) > placed.size()) {
+                    for (long serial : plugin.wallets().lockedSerials(aotv, wallet, ORPHAN_SCAN)) {
+                        if (!placed.contains(serial)) {
+                            out.add(aotvWord(serial));
+                        }
+                    }
+                }
+            }
+        } catch (Exception exception) {
+            plugin.getLogger().warning("Owned NFT check failed for " + wallet + ": " + exception.getMessage());
+        }
+        return out;
     }
 
     boolean craftVoid(Player player) {
@@ -2962,7 +3017,7 @@ final class WordChain implements Listener {
         });
     }
 
-    private void loginLanded(Player player, boolean fromCreative, BigInteger[] words, BigInteger combat) {
+    private void loginLanded(Player player, boolean fromCreative, BigInteger[] words, BigInteger combat, List<BigInteger> orphans) {
         if (!player.isOnline()) {
             return;
         }
@@ -2990,6 +3045,38 @@ final class WordChain implements Listener {
             seat.again = false;
         }
         BigInteger[] sane = sanitize(player, seat.words);
+        int restored = 0;
+        if (orphans != null && !orphans.isEmpty() && !pendingWorld && !seat.bagBusy) {
+            // One write moves at most 8 slots; anything left comes back on the next login.
+            int room = 8 - dirty(seat.words, sane).size();
+            for (BigInteger word : orphans) {
+                if (restored >= room) {
+                    break;
+                }
+                if (isGear(word) && HoldItems.stack(plugin, itemId(word), 1, 0) == null) {
+                    continue;
+                }
+                int slot = -1;
+                for (int s = 0; s < 36; s++) {
+                    if (s != STAR && sane[s].equals(ZERO)) {
+                        slot = s;
+                        break;
+                    }
+                }
+                if (slot < 0) {
+                    break;
+                }
+                sane[slot] = word;
+                restored++;
+            }
+            if (restored > 0) {
+                plugin.getLogger().info("Restoring " + restored + " owned NFT(s) for " + player.getName()
+                        + " into empty bag slots (owned and locked onchain, missing from the bag).");
+                tell(player, "Restoring " + restored + " item(s) you own onchain into your bag.", NamedTextColor.GREEN);
+            } else if (!orphans.isEmpty()) {
+                tell(player, "Free a bag slot and log in again to get back items you own onchain.", NamedTextColor.YELLOW);
+            }
+        }
         boolean dropped = !Arrays.equals(sane, seat.words);
         paint(player, sane);
         if (dropped && !pendingWorld && !seat.bagBusy) {
@@ -3219,7 +3306,7 @@ final class WordChain implements Listener {
 
     /**
      * Load-time sanity check (never trust the chain blindly): a word must be a known item with a sane count,
-     * or a Voidstep Blade of the configured collection. Anything else is dropped from the view and logged;
+     * a SkyGear token of the configured collection, or a Voidstep Blade. Anything else is dropped from the view and logged;
      * the next signed write clears it onchain.
      */
     private BigInteger[] sanitize(Player player, BigInteger[] words) {
@@ -3236,6 +3323,9 @@ final class WordChain implements Listener {
                 int n = count(word);
                 ok = n > 0 && n <= maxStack(item) && HoldItems.stack(plugin, item, 1, 0) != null
                         && word.shiftRight(48).and(MASK16).signum() == 0 && word.shiftRight(224).signum() == 0;
+            } else if (isGear(word)) {
+                // SkyGear tokens (tools, weapons, armor): one item with a serial, minted by the bag contract.
+                ok = serial(word) > 0 && HoldItems.stack(plugin, itemId(word), 1, 0) != null;
             } else {
                 ok = isAotv(word);
             }

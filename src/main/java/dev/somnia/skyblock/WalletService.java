@@ -738,6 +738,48 @@ final class WalletService {
         return "0x" + raw.substring(raw.length() - 40);
     }
 
+    private BigInteger viewUint(String contract, Function function) throws IOException {
+        String raw = call("0x0000000000000000000000000000000000000000", contract, function);
+        if (raw == null || raw.length() <= 2) {
+            return BigInteger.ZERO;
+        }
+        return new BigInteger(1, Numeric.hexStringToByteArray(raw));
+    }
+
+    /** ERC-721 balanceOf on SkyGear2 or Aotv2. */
+    long nftBalance(String contract, String owner) throws IOException {
+        return viewUint(contract, new Function("balanceOf", List.of(new Address(owner)), Collections.emptyList())).longValue();
+    }
+
+    /** SkyGear2.itemOf(serial): the item id the token was minted for. */
+    int gearItem(long serial) throws IOException {
+        return viewUint(gearContract(), new Function("itemOf", List.of(new Uint256(BigInteger.valueOf(serial))), Collections.emptyList())).intValue();
+    }
+
+    /** Serials 1 .. nextId-1 (at most cap) of an NFT collection that this owner holds and that are locked in the game. */
+    List<Long> lockedSerials(String contract, String owner, int cap) throws IOException {
+        long next = viewUint(contract, new Function("nextId", Collections.emptyList(), Collections.emptyList())).longValue();
+        long last = Math.min(next - 1, cap);
+        List<Long> out = new ArrayList<>();
+        for (long serial = 1; serial <= last; serial++) {
+            Function ownerOf = new Function("ownerOf", List.of(new Uint256(BigInteger.valueOf(serial))), Collections.emptyList());
+            String raw;
+            try {
+                raw = call("0x0000000000000000000000000000000000000000", contract, ownerOf);
+            } catch (IOException burned) {
+                continue;
+            }
+            if (raw == null || raw.length() < 42 || !("0x" + raw.substring(raw.length() - 40)).equalsIgnoreCase(owner)) {
+                continue;
+            }
+            Function locked = new Function("locked", List.of(new Uint256(BigInteger.valueOf(serial))), Collections.emptyList());
+            if (viewUint(contract, locked).signum() != 0) {
+                out.add(serial);
+            }
+        }
+        return out;
+    }
+
     boolean gearLocked(long serial) throws IOException {
         Function function = new Function("locked", List.of(new Uint256(BigInteger.valueOf(serial))), Collections.emptyList());
         return new BigInteger(1, Numeric.hexStringToByteArray(call("0x0000000000000000000000000000000000000000", gearContract(), function))).signum() != 0;
