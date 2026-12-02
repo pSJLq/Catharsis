@@ -38,6 +38,7 @@ cookie:
   receiver: "0x85b7D75cf35efC7E636FbDf3E82C92c6ceB5AC9D"   # where the SOMI goes (donation address)
   days: 4
   gate-commands: true        # without the buff, /ah /bz /bank (and their menu buttons) are closed; the hub NPCs always work
+  gas-reserve-stt: 0.3       # buff holders: below this (or 12 writes at the 3M cap, if higher) the sponsor wallet refills the purse
   sponsor-topup-stt: 0.1     # buff holders: the admin wallet tops the purse up by at least this when gas is short (no daily cap; sponsored STT can never be withdrawn)
   sponsor-exported-keys: false # false: purses whose key was exported are not topped up (they could move STT out without the plugin)
 

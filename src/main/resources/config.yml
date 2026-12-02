@@ -34,6 +34,7 @@ cookie:
   receiver: "0x85b7D75cf35efC7E636FbDf3E82C92c6ceB5AC9D"   # where the SOMI goes (donation address)
   days: 4
   gate-commands: true        # without the buff, /ah /bz /bank (and their menu buttons) are closed; the hub NPCs always work
+  gas-reserve-stt: 0.3       # buff holders: below this (or 12 writes at the 3M cap, if higher) the sponsor wallet refills the purse
   sponsor-topup-stt: 0.02    # buff holders: the admin wallet tops the purse up by at least this when gas is short
   sponsor-daily-cap-stt: 0.2 # max sponsored top-ups per purse per rolling 24h (persisted; stops drain if the key is emptied)
 event:

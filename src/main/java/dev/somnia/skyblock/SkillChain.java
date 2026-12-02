@@ -761,5 +761,8 @@ final class SkillChain implements Listener {
         Profile profile = plugin.profiles().get(player.getUniqueId());
         player.sendMessage(Component.text("Your skill XP is saved and waiting to go onchain, but your game purse has no STT for gas.", NamedTextColor.YELLOW));
         player.sendMessage(Component.text("Top up with /deposit. Your queued progress is sent as soon as STT arrives.", NamedTextColor.GRAY));
+        if (plugin.cookies() == null || !plugin.cookies().active(profile)) {
+            player.sendMessage(Component.text("Free test STT: the official Somnia testnet faucet.", NamedTextColor.GRAY));
+        }
     }
 }

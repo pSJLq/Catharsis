@@ -2555,6 +2555,7 @@ final class WordChain implements Listener {
                                 if (!message.equals(seat.bagFailTold)) {
                                     seat.bagFailTold = message;
                                     tell(player, message, NamedTextColor.RED);
+                                    tellFaucet(player);
                                 }
                             }
                             return;
@@ -4340,6 +4341,16 @@ final class WordChain implements Listener {
 
     private void tellGas(Player player) {
         tell(player, "Not enough STT for gas, use /deposit.", NamedTextColor.RED);
+        tellFaucet(player);
+    }
+
+    /** Players without a Booster Cookie fund their own gas: name the official faucet (no link). Cookie purses are topped up. */
+    void tellFaucet(Player player) {
+        Profile profile = plugin.profiles().get(player.getUniqueId());
+        if (plugin.cookies() != null && plugin.cookies().active(profile)) {
+            return;
+        }
+        tell(player, "Free test STT for gas: the official Somnia testnet faucet.", NamedTextColor.GRAY);
     }
 
     private String gasFailMessage(UUID id, boolean bagOnly) {

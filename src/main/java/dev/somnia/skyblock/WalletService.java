@@ -2474,7 +2474,7 @@ final class WalletService {
     }
 
     private BigInteger sponsored(Profile profile, String from, BigInteger balance, BigInteger need, BigInteger gasPart) {
-        BigInteger target = need.max(typicalBagFee(from).multiply(BigInteger.valueOf(12L)));
+        BigInteger target = need.max(typicalBagFee(from).multiply(BigInteger.valueOf(12L))).max(cookieGasReserve());
         if (plugin.cookies() == null || !plugin.cookies().active(profile)) {
             return balance;
         }
@@ -2495,7 +2495,7 @@ final class WalletService {
                     return fresh;
                 }
                 missing = target.max(need).subtract(fresh);
-                // Cover 12 in-flight bag writes (pipeline depth), at least the configured 0.1 STT float.
+                // Refill to the cookie gas reserve (12 in-flight writes at the 3M cap, at least 0.3 STT), never under the configured float.
                 BigInteger topUp = sponsorTopUpWei().max(target).max(need.shiftLeft(3)).max(missing);
                 Credentials admin = sponsorCredentials();
                 if (admin == null) {
@@ -2552,6 +2552,26 @@ final class WalletService {
         } catch (Exception exception) {
             return false;
         }
+    }
+
+    /**
+     * Booster Cookie gas reserve: below this the purse is refilled from the sponsor wallet. It is the larger of
+     * cookie.gas-reserve-stt (default 0.3 STT) and 12 in-flight writes at the 3M gas cap and the current max fee
+     * (about 0.27 STT at 7.5 gwei), so a full pipeline of cap-sized bag writes never runs dry. Only cookie holders
+     * are ever topped up; the game server never calls the public faucet.
+     */
+    BigInteger cookieGasReserve() {
+        BigInteger pipeline = GAS_CAP.multiply(maxFee()).multiply(BigInteger.valueOf(12L));
+        BigInteger floor;
+        try {
+            floor = Convert.toWei(new BigDecimal(plugin.getConfig().getString("cookie.gas-reserve-stt", "0.3").trim()), Convert.Unit.ETHER).toBigInteger();
+        } catch (Exception exception) {
+            floor = new BigInteger("300000000000000000");
+        }
+        if (floor.signum() <= 0) {
+            floor = new BigInteger("300000000000000000");
+        }
+        return pipeline.max(floor);
     }
 
     private BigInteger sponsorTopUpWei() {

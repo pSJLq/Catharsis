@@ -50,10 +50,10 @@ final class SkyCommands implements CommandExecutor, TabCompleter {
                     .hoverEvent(net.kyori.adventure.text.event.HoverEvent.showText(Component.text("Click to copy", NamedTextColor.YELLOW)))
                     .append(Component.text("  [Copy]", NamedTextColor.GREEN, net.kyori.adventure.text.format.TextDecoration.BOLD)
                             .decoration(net.kyori.adventure.text.format.TextDecoration.UNDERLINED, false)));
-            player.sendMessage(Component.text("Free test STT: ", NamedTextColor.GRAY)
-                    .append(Component.text("[Open the Somnia faucet]", NamedTextColor.GREEN, net.kyori.adventure.text.format.TextDecoration.UNDERLINED)
-                            .clickEvent(net.kyori.adventure.text.event.ClickEvent.openUrl(FAUCET))
-                            .hoverEvent(net.kyori.adventure.text.event.HoverEvent.showText(Component.text(FAUCET + "\nPaste your copied address there.", NamedTextColor.YELLOW)))));
+            boolean booster = plugin.cookies() != null && plugin.cookies().active(profile);
+            player.sendMessage(Component.text(booster
+                    ? "Booster Cookie: your gas is topped up automatically."
+                    : "Free test STT: the official Somnia testnet faucet sends some to the address above.", NamedTextColor.GRAY));
             String hint = plugin.wordMode()
                     ? "Send STT here. Breaks and teleports happen now and roll back if the signature fails. You pay the gas. /withdraw <amount> <address>"
                     : "Send STT here. Breaks stay instant. You pay the gas. /withdraw <amount> <address>";
@@ -204,8 +204,6 @@ final class SkyCommands implements CommandExecutor, TabCompleter {
         return true;
     }
 
-    /** Official Shannon (chain 50312) faucet, per docs.somnia.network/blockchain/faucet. */
-    static final String FAUCET = "https://explorer.testnet.somnia.network/faucet";
 
     private void tellBalance(Player player, Profile profile) {
         UUID id = player.getUniqueId();
