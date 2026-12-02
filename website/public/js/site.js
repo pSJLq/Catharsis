@@ -976,33 +976,72 @@
   window.requestAnimationFrame(frame);
 })();
 
-// ---- Donate easter egg: after a real 5 SOMI transfer to the donate address (checked by the site on Somnia mainnet,
-// one transfer unlocks one browser), the visitor can throw an axe or a tomato at the face in the footer.
+// ---- Donate easter egg: a real SOMI transfer to the donate address (checked on Somnia mainnet, chain 5031)
+// unlocks throws: floor(amount / 5), so 5 SOMI is one throw, 10 is two. Axe or tomato, each click uses one.
+// The axe follows the cursor and, on click, flies into the face and sticks, with cracks at the impact.
 (function () {
   var open = document.querySelector("[data-tip-open]");
   var form = document.querySelector("[data-tip-form]");
   var arms = document.querySelector("[data-tip-arms]");
   var target = document.querySelector("[data-tip-target]");
-  if (!open || !form || !arms || !target) return;
+  var face = document.querySelector("[data-tip-face]");
+  if (!open || !form || !arms || !target || !face) return;
   var KEY = "catharsis-tip";
+  var AXE_SRC = "/img/tip-axe.png?v=20261202-tip2";
+  var TOM_SRC = "/img/tip-tomato.png?v=20261202-tip2";
+  // Blade leads up-right in the PNG; handle sits down-left. Shaft angle is used so the blade points at the face.
+  var SHAFT = -46;
+  var BLADE_ORIGIN = "90% 28%";
+  var GRIP = { x: 0.38, y: 0.62 };
+  var AXE_W = 124;
+  var TOM_W = 46;
   var msg = form.querySelector("[data-tip-msg]");
   var input = form.querySelector("input");
+  var leftEl = arms.querySelector("[data-tip-left]");
   var reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var fine = window.matchMedia && window.matchMedia("(pointer: fine)").matches;
   var saved = null;
+  var armed = null;
+  var flying = false;
+  var hand = null;
+  var ptr = { x: 0, y: 0 };
   try { saved = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) { saved = null; }
+  if (saved && saved.token && saved.left == null) {
+    saved.throws = saved.throws || 1;
+    saved.left = saved.throws;
+    persist();
+  }
 
+  function persist() {
+    try { localStorage.setItem(KEY, JSON.stringify(saved)); } catch (e) {}
+  }
+  function left() { return (saved && saved.left) || 0; }
+  function paintLeft() {
+    if (!leftEl) return;
+    var n = left();
+    leftEl.textContent = n <= 0 ? "No throws left." : n === 1 ? "1 throw left" : n + " throws left";
+    var buttons = arms.querySelectorAll("[data-throw]");
+    for (var i = 0; i < buttons.length; i++) buttons[i].disabled = n <= 0;
+  }
   function unlock() {
     form.hidden = true;
     arms.hidden = false;
     open.textContent = "Throw something";
     open.setAttribute("aria-expanded", "true");
+    paintLeft();
+  }
+  function preload() {
+    [AXE_SRC, TOM_SRC].forEach(function (src) { var i = new Image(); i.src = src; });
   }
   if (saved && saved.token) unlock();
+  preload();
 
   open.addEventListener("click", function () {
     if (saved && saved.token) {
-      arms.hidden = !arms.hidden;
-      open.setAttribute("aria-expanded", String(!arms.hidden));
+      var hide = !arms.hidden;
+      arms.hidden = hide;
+      open.setAttribute("aria-expanded", String(!hide));
+      if (hide) disarm();
       return;
     }
     form.hidden = !form.hidden;
@@ -1020,56 +1059,273 @@
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
       .then(function (res) {
         if (!res.ok || !res.j.ok) { msg.textContent = (res.j && res.j.error) || "That did not work."; return; }
-        saved = { hash: m[0].toLowerCase(), token: res.j.token };
-        try { localStorage.setItem(KEY, JSON.stringify(saved)); } catch (e) {}
+        var n = Math.max(1, Math.min(200, Number(res.j.throws) || 1));
+        saved = { hash: m[0].toLowerCase(), token: res.j.token, throws: n, left: n };
+        persist();
         msg.textContent = "";
         unlock();
       })
       .catch(function () { msg.textContent = "The check is not answering. Try again later."; });
   });
 
-  function svgOf(kind) {
-    var b = arms.querySelector('[data-throw="' + kind + '"] svg');
-    return b ? b.cloneNode(true) : null;
+  function faceBox() { return target.getBoundingClientRect(); }
+  function faceCenter() {
+    var b = faceBox();
+    return { x: b.left + b.width / 2, y: b.top + b.height / 2, r: Math.min(b.width, b.height) / 2 };
   }
-
-  function hit(kind) {
-    target.classList.remove("is-hit");
-    void target.offsetWidth;
-    target.classList.add("is-hit");
-    var mark = document.createElement("span");
-    mark.className = kind === "tomato" ? "tip-splat" : "tip-stuck";
-    if (kind === "axe") { var s = svgOf("axe"); if (s) { s.setAttribute("width", "34"); s.setAttribute("height", "34"); mark.appendChild(s); } }
-    mark.style.left = (25 + Math.random() * 50) + "%";
-    mark.style.top = (20 + Math.random() * 45) + "%";
-    target.appendChild(mark);
-    window.setTimeout(function () { mark.classList.add("is-gone"); }, kind === "tomato" ? 4200 : 1800);
-    window.setTimeout(function () { mark.remove(); }, kind === "tomato" ? 5200 : 2600);
+  function aimRot(x, y) {
+    var c = faceCenter();
+    return Math.atan2(c.y - y, c.x - x) * 180 / Math.PI - SHAFT;
+  }
+  function ensureHand() {
+    if (hand) return hand;
+    hand = document.createElement("img");
+    hand.className = "tip-hand";
+    hand.alt = "";
+    hand.hidden = true;
+    document.body.appendChild(hand);
+    return hand;
+  }
+  function placeHand(x, y, rot, kind) {
+    var el = ensureHand();
+    var w = kind === "tomato" ? TOM_W : AXE_W;
+    var gx = kind === "tomato" ? 0.5 : GRIP.x;
+    var gy = kind === "tomato" ? 0.5 : GRIP.y;
+    el.width = w;
+    el.style.width = w + "px";
+    el.style.transformOrigin = (gx * 100) + "% " + (gy * 100) + "%";
+    el.style.transform = "translate(" + (x - w * gx) + "px," + (y - w * (el.naturalHeight ? el.naturalHeight / el.naturalWidth : 0.96) * gy) + "px) rotate(" + rot + "deg)";
+  }
+  function arm(kind) {
+    if (left() <= 0) return;
+    if (armed === kind) { disarm(); return; }
+    armed = kind;
+    document.body.classList.add("tip-aiming");
+    document.body.classList.toggle("tip-aim-axe", kind === "axe");
+    document.body.classList.toggle("tip-aim-tomato", kind === "tomato");
+    var el = ensureHand();
+    el.src = kind === "axe" ? AXE_SRC : TOM_SRC;
+    el.className = "tip-hand tip-hand-" + kind;
+    el.hidden = !fine;
+    if (fine) placeHand(ptr.x, ptr.y, kind === "axe" ? aimRot(ptr.x, ptr.y) : 0, kind);
+    var buttons = arms.querySelectorAll("[data-throw]");
+    for (var i = 0; i < buttons.length; i++) buttons[i].classList.toggle("is-on", buttons[i].getAttribute("data-throw") === kind);
+    if (leftEl) leftEl.textContent = (left() === 1 ? "1 throw left" : left() + " throws left") + (fine ? ". Aim, then click." : ". Then tap the face.");
+  }
+  function disarm() {
+    armed = null;
+    document.body.classList.remove("tip-aiming", "tip-aim-axe", "tip-aim-tomato");
+    if (hand) hand.hidden = true;
+    var buttons = arms.querySelectorAll("[data-throw]");
+    for (var i = 0; i < buttons.length; i++) buttons[i].classList.remove("is-on");
+    paintLeft();
   }
 
   arms.addEventListener("click", function (event) {
     var btn = event.target.closest("[data-throw]");
-    if (!btn) return;
-    var kind = btn.getAttribute("data-throw");
-    if (reduced || !Element.prototype.animate) { hit(kind); return; }
-    var from = btn.getBoundingClientRect();
-    var to = target.getBoundingClientRect();
-    var fly = document.createElement("span");
-    fly.className = "tip-fly";
-    var s = svgOf(kind);
-    if (!s) return;
-    s.setAttribute("width", "30"); s.setAttribute("height", "30");
-    fly.appendChild(s);
+    if (!btn || btn.disabled) return;
+    event.preventDefault();
+    arm(btn.getAttribute("data-throw"));
+  });
+
+  function onMove(event) {
+    ptr.x = event.clientX;
+    ptr.y = event.clientY;
+    if (!armed || flying || !fine || (hand && hand.hidden)) return;
+    placeHand(ptr.x, ptr.y, armed === "axe" ? aimRot(ptr.x, ptr.y) : 0, armed);
+  }
+  document.addEventListener("pointermove", onMove, { passive: true });
+  document.addEventListener("mousemove", onMove, { passive: true });
+
+  function hitPoint(fromX, fromY, clickX, clickY) {
+    var c = faceCenter();
+    var dx = clickX - c.x, dy = clickY - c.y;
+    var d = Math.hypot(dx, dy);
+    if (d < c.r * 0.92 && d > 2) {
+      var k = Math.min(0.78, d / c.r);
+      return { x: c.x + dx / d * c.r * k, y: c.y + dy / d * c.r * k };
+    }
+    var vx = c.x - fromX, vy = c.y - fromY;
+    var len = Math.hypot(vx, vy) || 1;
+    var enter = 0.28 + Math.random() * 0.3;
+    return { x: c.x - vx / len * c.r * enter, y: c.y - vy / len * c.r * enter };
+  }
+
+  function consume() {
+    if (!saved) return false;
+    if (saved.left <= 0) return false;
+    saved.left -= 1;
+    persist();
+    paintLeft();
+    return true;
+  }
+
+  function crackAt(px, py, w, h) {
+    var ns = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+    svg.setAttribute("class", "tip-cracks");
+    var n = 7 + Math.floor(Math.random() * 3);
+    for (var i = 0; i < n; i++) {
+      var ang = -Math.PI + (i / n) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
+      var len = Math.min(w, h) * (0.28 + Math.random() * 0.42);
+      var pts = px.toFixed(1) + "," + py.toFixed(1);
+      var x = px, y = py;
+      var steps = 3 + Math.floor(Math.random() * 3);
+      for (var s = 1; s <= steps; s++) {
+        var t = s / steps;
+        x = px + Math.cos(ang) * len * t + (Math.random() - 0.5) * 7;
+        y = py + Math.sin(ang) * len * t + (Math.random() - 0.5) * 7;
+        pts += " " + x.toFixed(1) + "," + y.toFixed(1);
+        if (s === 2 && Math.random() > 0.4) {
+          var b = document.createElementNS(ns, "polyline");
+          var bx = x + Math.cos(ang + 0.9) * len * 0.25;
+          var by = y + Math.sin(ang + 0.9) * len * 0.25;
+          b.setAttribute("points", x.toFixed(1) + "," + y.toFixed(1) + " " + bx.toFixed(1) + "," + by.toFixed(1));
+          b.setAttribute("class", "tip-crack");
+          svg.appendChild(b);
+        }
+      }
+      var p = document.createElementNS(ns, "polyline");
+      p.setAttribute("points", pts);
+      p.setAttribute("class", "tip-crack");
+      svg.appendChild(p);
+    }
+    face.appendChild(svg);
+  }
+
+  function impactFx(kind, hx, hy, dirX, dirY) {
+    var box = faceBox();
+    var lx = hx - box.left, ly = hy - box.top;
+    target.style.setProperty("--jx", (dirX * 9).toFixed(1) + "px");
+    target.style.setProperty("--jy", (dirY * 9).toFixed(1) + "px");
+    target.classList.remove("is-hit");
+    void target.offsetWidth;
+    target.classList.add("is-hit");
+    if (kind === "axe") crackAt(lx, ly, box.width, box.height);
+    var flash = document.createElement("span");
+    flash.className = "tip-flash";
+    flash.style.left = lx + "px";
+    flash.style.top = ly + "px";
+    face.appendChild(flash);
+    window.setTimeout(function () { flash.remove(); }, 280);
+    var bits = kind === "axe" ? 8 : 6;
+    for (var i = 0; i < bits; i++) {
+      var shard = document.createElement("span");
+      shard.className = kind === "axe" ? "tip-shard" : "tip-juice";
+      var ang = Math.atan2(dirY, dirX) + Math.PI + (Math.random() - 0.5) * 1.6;
+      var dist = 18 + Math.random() * 36;
+      shard.style.left = lx + "px";
+      shard.style.top = ly + "px";
+      shard.style.setProperty("--sx", (Math.cos(ang) * dist).toFixed(1) + "px");
+      shard.style.setProperty("--sy", (Math.sin(ang) * dist + 8).toFixed(1) + "px");
+      shard.style.setProperty("--rot", (Math.random() * 180 - 90).toFixed(0) + "deg");
+      face.appendChild(shard);
+      (function (node) { window.setTimeout(function () { node.remove(); }, 520); })(shard);
+    }
+  }
+
+  function stickAxe(hx, hy, rot) {
+    var box = faceBox();
+    var el = document.createElement("img");
+    el.src = AXE_SRC;
+    el.alt = "";
+    el.className = "tip-stuck-axe";
+    var w = 100, h = 100 * 402 / 420;
+    el.style.width = w + "px";
+    el.style.left = (hx - box.left - w * 0.9) + "px";
+    el.style.top = (hy - box.top - h * 0.28) + "px";
+    el.style.transformOrigin = BLADE_ORIGIN;
+    el.style.transform = "rotate(" + rot + "deg) scale(0.86)";
+    target.appendChild(el);
+  }
+
+  function splat(hx, hy) {
+    var box = faceBox();
+    var mark = document.createElement("span");
+    mark.className = "tip-splat";
+    mark.style.left = (hx - box.left) + "px";
+    mark.style.top = (hy - box.top) + "px";
+    face.appendChild(mark);
+  }
+
+  function flyTo(kind, x0, y0, hit) {
+    flying = true;
+    if (hand) hand.hidden = true;
+    var startRot = kind === "axe" ? aimRot(x0, y0) : 0;
+    var travel = Math.atan2(hit.y - y0, hit.x - x0);
+    var endRot = kind === "axe" ? travel * 180 / Math.PI - SHAFT : startRot + 200;
+    var dist = Math.hypot(hit.x - x0, hit.y - y0);
+    var dur = reduced ? 1 : Math.min(520, Math.max(280, dist * 0.7));
+    var midX = (x0 + hit.x) / 2;
+    var midY = (y0 + hit.y) / 2 - Math.min(70, dist * 0.16);
+    var spins = kind === "axe" ? (dist > 180 ? 360 : 180) : 140;
+    var fly = document.createElement("img");
+    fly.className = "tip-hand tip-fly-real tip-hand-" + kind;
+    fly.src = kind === "axe" ? AXE_SRC : TOM_SRC;
+    fly.alt = "";
+    var w = kind === "axe" ? AXE_W : TOM_W;
+    fly.style.width = w + "px";
+    var ox = kind === "axe" ? 0.9 : 0.5;
+    var oy = kind === "axe" ? 0.28 : 0.5;
+    fly.style.transformOrigin = (ox * 100) + "% " + (oy * 100) + "%";
     document.body.appendChild(fly);
-    var x0 = from.left + from.width / 2 - 15, y0 = from.top + from.height / 2 - 15;
-    var x1 = to.left + to.width * (0.35 + Math.random() * 0.3) - 15, y1 = to.top + to.height * (0.3 + Math.random() * 0.3) - 15;
-    var peak = Math.min(y0, y1) - 90;
-    var spin = kind === "axe" ? 720 : 220;
-    var anim = fly.animate([
-      { transform: "translate(" + x0 + "px," + y0 + "px) rotate(0deg)" },
-      { transform: "translate(" + ((x0 + x1) / 2) + "px," + peak + "px) rotate(" + spin / 2 + "deg)", offset: 0.5 },
-      { transform: "translate(" + x1 + "px," + y1 + "px) rotate(" + spin + "deg)" }
-    ], { duration: 560, easing: "cubic-bezier(.3,.1,.6,1)" });
-    anim.onfinish = function () { fly.remove(); hit(kind); };
+    var t0 = performance.now();
+    function at(t) {
+      var e = t * t * (1.35 - 0.35 * t);
+      var u = 1 - e, uu = u * u, ee = e * e, ue = 2 * u * e;
+      var x = uu * x0 + ue * midX + ee * hit.x;
+      var y = uu * y0 + ue * midY + ee * hit.y;
+      var rot = startRot + (endRot + spins - startRot) * e;
+      var sc = t < 0.82 ? 1.02 + 0.1 * Math.sin(t * Math.PI) : 1.12 - (t - 0.82) / 0.18 * 0.28;
+      fly.style.transform = "translate(" + (x - w * ox) + "px," + (y - w * (fly.naturalHeight ? fly.naturalHeight / fly.naturalWidth : 0.96) * oy) + "px) rotate(" + rot + "deg) scale(" + sc + ")";
+    }
+    function done() {
+      fly.remove();
+      var dirL = Math.hypot(hit.x - x0, hit.y - y0) || 1;
+      var dx = (hit.x - x0) / dirL, dy = (hit.y - y0) / dirL;
+      if (kind === "axe") stickAxe(hit.x, hit.y, endRot);
+      else splat(hit.x, hit.y);
+      impactFx(kind, hit.x, hit.y, dx, dy);
+      flying = false;
+      if (left() > 0 && armed && fine) {
+        ensureHand().hidden = false;
+        placeHand(ptr.x, ptr.y, armed === "axe" ? aimRot(ptr.x, ptr.y) : 0, armed);
+      }
+    }
+    if (reduced) { at(1); done(); return; }
+    function frame(now) {
+      var t = Math.min(1, (now - t0) / dur);
+      at(t);
+      if (t < 1) window.requestAnimationFrame(frame);
+      else done();
+    }
+    window.requestAnimationFrame(frame);
+  }
+
+  function startThrow(fromX, fromY, clickX, clickY) {
+    if (!armed || flying || left() <= 0) return;
+    var kind = armed;
+    var startX = fromX, startY = fromY;
+    if (!fine) {
+      var btn = arms.querySelector('[data-throw="' + kind + '"]');
+      var br = btn ? btn.getBoundingClientRect() : { left: fromX - 80, top: fromY + 80, width: 40, height: 40 };
+      startX = br.left + br.width / 2;
+      startY = br.top + br.height / 2;
+    }
+    var hit = hitPoint(startX, startY, clickX, clickY);
+    if (!consume()) return;
+    flyTo(kind, startX, startY, hit);
+    if (left() <= 0) disarm();
+  }
+
+  document.addEventListener("pointerdown", function (event) {
+    if (!armed || flying) return;
+    if (event.target.closest("a, input, textarea, select, [data-copy], [data-tip-open], [data-throw]")) return;
+    var onFace = event.target.closest("[data-tip-target], .hall-brand, .studio-marks");
+    if (!onFace && event.pointerType !== "mouse") return;
+    if (!onFace && !fine) return;
+    event.preventDefault();
+    startThrow(event.clientX, event.clientY, event.clientX, event.clientY);
   });
 })();

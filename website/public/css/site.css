@@ -1205,43 +1205,127 @@ html.is-grabbed, html.is-grabbed body { overflow: hidden; }
   font-size: 13px;
   cursor: pointer;
 }
-.tip-row button:hover, .tip-arms button:hover { border-color: var(--green-line); color: #fff; }
+.tip-row button:hover, .tip-arms button:hover, .tip-arms button.is-on { border-color: var(--green-line); color: #fff; }
 .tip-msg { min-height: 1em; }
-.tip-arms { display: flex; gap: 8px; margin: 10px 0 0; }
+.tip-arms { display: flex; gap: 8px; margin: 10px 0 0; align-items: center; flex-wrap: wrap; }
 .tip-arms[hidden], .tip-form[hidden] { display: none; }
-.tip-arms button { display: grid; place-items: center; padding: 4px; }
-.tip-target { position: relative; display: inline-block; }
-.tip-target.is-hit .mark-face { animation: tip-wobble 0.42s ease-out; }
-@keyframes tip-wobble {
-  0% { transform: none; }
-  25% { transform: translateX(-5px) rotate(-4deg); }
-  55% { transform: translateX(4px) rotate(3deg); }
-  80% { transform: translateX(-2px) rotate(-1deg); }
+.tip-arms button { display: grid; place-items: center; padding: 3px 6px; }
+.tip-arms button img { display: block; width: 32px; height: auto; pointer-events: none; }
+.tip-arms button[data-throw="tomato"] img { width: 24px; }
+.tip-arms button:disabled { opacity: 0.35; cursor: default; }
+.tip-left { color: #7a7a7a; font-size: 12px; }
+.tip-target {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+}
+.tip-target .mark-face { position: relative; z-index: 0; }
+.tip-face {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 2;
+}
+.tip-target.is-hit {
+  animation: tip-impact 0.28s ease-out;
+}
+@keyframes tip-impact {
+  0% { transform: translate(var(--jx, 0), var(--jy, 0)); }
+  55% { transform: translate(calc(var(--jx, 0) * 0.25), calc(var(--jy, 0) * 0.25)); }
   100% { transform: none; }
 }
-.tip-fly { position: fixed; left: 0; top: 0; z-index: 90; pointer-events: none; }
-.tip-fly svg { display: block; }
-.tip-splat, .tip-stuck {
-  position: absolute;
+body.tip-aiming, body.tip-aiming * { cursor: none !important; }
+body.tip-aiming a, body.tip-aiming button, body.tip-aiming input { cursor: pointer !important; }
+.tip-hand {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 124px;
+  height: auto;
   pointer-events: none;
-  transform: translate(-50%, -50%);
-  transition: opacity 0.9s ease, transform 0.9s ease;
+  z-index: 120;
+  filter: drop-shadow(2px 5px 4px rgba(0, 0, 0, 0.55));
+  will-change: transform;
+}
+.tip-hand-tomato { width: 46px; }
+.tip-fly-real { z-index: 130; }
+.tip-stuck-axe {
+  position: absolute;
+  width: 108px;
+  height: auto;
+  pointer-events: none;
+  z-index: 4;
+  filter: drop-shadow(1px 3px 2px rgba(0, 0, 0, 0.65));
+}
+.tip-cracks {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.tip-crack {
+  fill: none;
+  stroke: #2a1c14;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 0.5px rgba(255, 255, 255, 0.55));
+}
+.tip-flash {
+  position: absolute;
+  width: 28px;
+  height: 28px;
+  margin: -14px 0 0 -14px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.85) 0 22%, rgba(255, 230, 200, 0.35) 40%, transparent 70%);
+  animation: tip-flash 0.26s ease-out forwards;
+}
+@keyframes tip-flash {
+  from { transform: scale(0.35); opacity: 1; }
+  to { transform: scale(2.1); opacity: 0; }
+}
+.tip-shard, .tip-juice {
+  position: absolute;
+  width: 5px;
+  height: 3px;
+  margin: -2px 0 0 -2px;
+  pointer-events: none;
+  background: #c9c4b8;
+  animation: tip-shard 0.48s ease-out forwards;
+}
+.tip-juice {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #c8302a;
+}
+@keyframes tip-shard {
+  from { transform: translate(0, 0) rotate(0deg); opacity: 1; }
+  to { transform: translate(var(--sx, 20px), var(--sy, 16px)) rotate(var(--rot, 40deg)); opacity: 0; }
 }
 .tip-splat {
-  width: 34px;
-  height: 26px;
+  position: absolute;
+  width: 42px;
+  height: 34px;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
   background:
-    radial-gradient(circle at 50% 50%, #c8302a 0 38%, transparent 40%),
+    radial-gradient(circle at 50% 50%, #c8302a 0 38%, transparent 41%),
     radial-gradient(circle at 18% 30%, #c8302a 0 12%, transparent 14%),
     radial-gradient(circle at 82% 70%, #a82620 0 13%, transparent 15%),
-    radial-gradient(circle at 70% 18%, #e04a3a 0 9%, transparent 11%);
-  opacity: 0.92;
+    radial-gradient(circle at 70% 18%, #e04a3a 0 9%, transparent 11%),
+    radial-gradient(circle at 30% 80%, #9a1c18 0 10%, transparent 12%);
+  opacity: 0.9;
+  filter: blur(0.2px);
 }
-.tip-stuck svg { display: block; transform: rotate(-35deg); }
-.tip-splat.is-gone { opacity: 0; transform: translate(-50%, -20%); }
-.tip-stuck.is-gone { opacity: 0; transform: translate(-50%, 60px) rotate(40deg); }
 @media (prefers-reduced-motion: reduce) {
-  .tip-target.is-hit .mark-face { animation: none; }
+  .tip-target.is-hit { animation: none; }
+  .tip-flash, .tip-shard, .tip-juice { animation: none; opacity: 0; }
 }
 
 /* Where you go: four places on the home page. */

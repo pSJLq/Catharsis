@@ -2,6 +2,7 @@
 // transaction hash; the site checks that transfer on the mainnet RPC (chain 5031, not Shannon) and, once per hash,
 // unlocks a small joke in the footer: throwing an axe or a tomato at the avatar. Nothing is signed or sent from here.
 // Used hashes are kept in site/data/tips.json so one transfer unlocks one browser (that browser keeps a token).
+// Throws scale with the amount: floor(SOMI / 5), so 5 SOMI is one throw, 10 is two, and so on.
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -67,6 +68,13 @@ async function rpc(method, params) {
 
 let chainOk = false;
 
+// floor(wei / 5 SOMI), at least 1 when the transfer already passed the 5 SOMI check.
+export function throwsOf(wei) {
+  const n = Number(wei / MIN_WEI);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return n > 200 ? 200 : Math.floor(n);
+}
+
 // Checks one transfer. Returns { ok } or { status, error } for the visitor.
 export async function checkTransfer(hash) {
   if (!chainOk) {
@@ -76,13 +84,14 @@ export async function checkTransfer(hash) {
   const tx = await rpc('eth_getTransactionByHash', [hash]);
   if (!tx) return { status: 404, error: 'Not on Somnia mainnet yet. Wait a few seconds and try again.' };
   if (String(tx.to || '').toLowerCase() !== DONATE_LC) return { status: 422, error: 'That transfer did not go to the donate address.' };
-  if (BigInt(tx.value || '0x0') < MIN_WEI) return { status: 422, error: 'That transfer is under 5 SOMI.' };
+  const value = BigInt(tx.value || '0x0');
+  if (value < MIN_WEI) return { status: 422, error: 'That transfer is under 5 SOMI.' };
   if (!tx.blockNumber) return { status: 404, error: 'Still pending. Try again in a few seconds.' };
   const block = await rpc('eth_getBlockByNumber', [tx.blockNumber, false]);
   if (!block || Number(BigInt(block.timestamp || '0x0')) * 1000 < SINCE_MS) return { status: 422, error: 'That transfer is older than this joke. Send a new one.' };
   const receipt = await rpc('eth_getTransactionReceipt', [hash]);
   if (!receipt || receipt.status !== '0x1') return { status: 422, error: 'That transfer did not go through.' };
-  return { ok: true };
+  return { ok: true, throws: throwsOf(value) };
 }
 
 export async function handleTip(req, res, pathname, readBody) {
@@ -111,16 +120,17 @@ export async function handleTip(req, res, pathname, readBody) {
   const seen = used.hashes[hash];
   if (seen) {
     if (token && seen.token && crypto.timingSafeEqual(Buffer.from(token.padEnd(32).slice(0, 32)), Buffer.from(seen.token.padEnd(32).slice(0, 32)))) {
-      json(res, 200, { ok: true, token: seen.token });
+      json(res, 200, { ok: true, token: seen.token, throws: seen.throws || 1 });
     } else {
-      json(res, 409, { error: 'That transfer already unlocked a throw.' });
+      json(res, 409, { error: 'That transfer already unlocked its throws.' });
     }
     return true;
   }
+  let checked;
   try {
-    const r = await checkTransfer(hash);
-    if (!r.ok) {
-      json(res, r.status, { error: r.error });
+    checked = await checkTransfer(hash);
+    if (!checked.ok) {
+      json(res, checked.status, { error: checked.error });
       return true;
     }
   } catch (error) {
@@ -128,12 +138,13 @@ export async function handleTip(req, res, pathname, readBody) {
     return true;
   }
   const fresh = crypto.randomBytes(16).toString('hex');
-  used.hashes[hash] = { at: Date.now(), token: fresh };
+  const throws = checked.throws || 1;
+  used.hashes[hash] = { at: Date.now(), token: fresh, throws };
   try {
     save();
   } catch (error) {
     // still unlock this browser; the hash just is not remembered across a restart
   }
-  json(res, 200, { ok: true, token: fresh });
+  json(res, 200, { ok: true, token: fresh, throws });
   return true;
 }
