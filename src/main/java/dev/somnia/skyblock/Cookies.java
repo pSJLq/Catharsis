@@ -897,10 +897,10 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
         }
     }
 
-    /** Hidden address marker for the page, then a plain explanation for the player. */
+    /** Address marker in the chat text itself (UTF-8 the page can see). Hover alone is not reliable on Eagler. */
     private void sendFaucetWindow(Player player, Profile profile) {
-        player.sendMessage(Component.text("Faucet window.", NamedTextColor.GRAY)
-                .hoverEvent(HoverEvent.showText(Component.text(FAUCET_MARK + profile.wallet))));
+        String wallet = profile.wallet == null ? "" : profile.wallet.trim();
+        player.sendMessage(Component.text("Faucet window. " + FAUCET_MARK + wallet, NamedTextColor.GRAY));
         player.sendMessage(Component.text("A faucet window opened over the game. Press Send 1 STT there yourself. "
                 + "Closing it is fine: your Booster Cookie still tops up your gas.", NamedTextColor.GRAY));
     }

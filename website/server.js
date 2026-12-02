@@ -147,7 +147,60 @@ function etagMatches(req, etag) {
   });
 }
 
+const CLIENT_INDEX = path.join(root, 'client', 'index.html');
+const EARLY_HOOK_SRC = '/js/catharsis-early.js?v=20261202-faucet2';
+const EARLY_HOOK_TAG = Buffer.from('<script src="' + EARLY_HOOK_SRC + '"></script>');
+
+function isClientIndex(file) {
+  return path.resolve(file) === path.resolve(CLIENT_INDEX);
+}
+
+// Prefix /client/index.html with a tiny hook script so it wraps WebSocket before the game captures it.
+// The 76 MB client itself is never modified on disk or committed; a derived copy lives in site/.cache.
+async function ensureHookedClient(file, st) {
+  const key = statKey(st) + '-fh2';
+  const out = cachePath(file, key, '.hooked');
+  try {
+    const hs = await fs.promises.stat(out);
+    if (hs.isFile() && hs.size === st.size + EARLY_HOOK_TAG.length) return { file: out, st: hs };
+  } catch (e) {}
+  await fs.promises.mkdir(cacheDir, { recursive: true });
+  const tmp = out + '.tmp' + process.pid;
+  const fd = await fs.promises.open(file, 'r');
+  const nread = Math.min(65536, st.size);
+  const head = Buffer.alloc(nread);
+  const { bytesRead } = await fd.read(head, 0, nread, 0);
+  await fd.close();
+  const slice = head.subarray(0, bytesRead);
+  const html = slice.toString('latin1');
+  const m = /<head[^>]*>/i.exec(html);
+  const insertAt = m ? m.index + m[0].length : 0;
+  const ws = fs.createWriteStream(tmp);
+  await new Promise((resolve, reject) => {
+    ws.on('error', reject);
+    ws.on('finish', resolve);
+    ws.write(Buffer.concat([slice.subarray(0, insertAt), EARLY_HOOK_TAG, slice.subarray(insertAt)]));
+    if (st.size > bytesRead) {
+      fs.createReadStream(file, { start: bytesRead, highWaterMark: 1 << 20 }).on('error', reject).pipe(ws);
+    } else {
+      ws.end();
+    }
+  });
+  await fs.promises.rename(tmp, out);
+  const hs = await fs.promises.stat(out);
+  return { file: out, st: hs };
+}
+
 async function sendStatic(req, res, status, file, st) {
+  if (isClientIndex(file) && status === 200) {
+    try {
+      const hooked = await ensureHookedClient(file, st);
+      file = hooked.file;
+      st = hooked.st;
+    } catch (e) {
+      console.error('static: could not inject the client hook', e && e.message);
+    }
+  }
   const ext = path.extname(file).toLowerCase();
   const head = req.method === 'HEAD';
   const etag = '"' + statKey(st) + '"';
@@ -315,8 +368,14 @@ server.listen(port, HOST, () => {
   // Build the compressed copies of the big client files right away instead of on the first visit.
   for (const rel of ['client/index.html', 'client/assets.epk', 'client/sounds.epk']) {
     const file = path.join(root, rel);
-    fs.promises.stat(file).then((st) => {
-      if (st.isFile() && st.size >= PRECOMPRESS_MIN) ensureVariants(file, st);
+    fs.promises.stat(file).then(async (st) => {
+      if (!st.isFile() || st.size < PRECOMPRESS_MIN) return;
+      if (rel === 'client/index.html') {
+        const hooked = await ensureHookedClient(file, st);
+        ensureVariants(hooked.file, hooked.st);
+        return;
+      }
+      ensureVariants(file, st);
     }).catch(() => {});
   }
 });

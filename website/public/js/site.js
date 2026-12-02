@@ -131,32 +131,42 @@
 
   function hookSocket() {
     if (!loadState || !frame) return;
-    var win, doc, Orig;
     try {
-      win = frame.contentWindow;
+      var win = frame.contentWindow;
       if (!win || !win.location || win.location.pathname.indexOf("/client/") !== 0) return;
-      doc = win.document;
+      var doc = win.document;
       if (!doc || doc === loadState.hookedDoc || doc === loadState.staleDoc) return;
-      Orig = win.WebSocket;
-      if (!Orig) return;
-      var Wrapped = function (url, protocols) {
-        var sock = protocols === undefined ? new Orig(url) : new Orig(url, protocols);
-        try {
-          if (loadState) loadState.wsSeen = true;
-          sock.addEventListener("open", function () { if (loadState) loadState.wsOpen = true; });
-        } catch (e) {}
-        return sock;
-      };
-      Wrapped.prototype = Orig.prototype;
-      Wrapped.CONNECTING = Orig.CONNECTING;
-      Wrapped.OPEN = Orig.OPEN;
-      Wrapped.CLOSING = Orig.CLOSING;
-      Wrapped.CLOSED = Orig.CLOSED;
-      win.WebSocket = Wrapped;
+      if (!installGameSocketHook(win)) return;
       loadState.hookedDoc = doc;
       window.clearInterval(loadState.hook);
       loadState.hook = 0;
     } catch (e) {}
+  }
+
+  // One wrapper: loading-state flags and the faucet scanner. Does not replace an already-installed hook.
+  function installGameSocketHook(win) {
+    if (!win) return false;
+    if (win.WebSocket && win.WebSocket.__catharsisHook) return true;
+    var Orig = win.WebSocket;
+    if (!Orig) return false;
+    var Wrapped = function (url, protocols) {
+      var sock = protocols === undefined ? new Orig(url) : new Orig(url, protocols);
+      try {
+        if (loadState) loadState.wsSeen = true;
+        sock.addEventListener("open", function () { if (loadState) loadState.wsOpen = true; });
+        sock.addEventListener("message", onGameSocketMessage);
+      } catch (e) {}
+      return sock;
+    };
+    Wrapped.prototype = Orig.prototype;
+    Wrapped.CONNECTING = Orig.CONNECTING;
+    Wrapped.OPEN = Orig.OPEN;
+    Wrapped.CLOSING = Orig.CLOSING;
+    Wrapped.CLOSED = Orig.CLOSED;
+    Wrapped.__catharsisHook = true;
+    win.WebSocket = Wrapped;
+    win.__catharsisFaucetHook = true;
+    return true;
   }
 
   function loadingTick() {
@@ -305,61 +315,96 @@
     window.setTimeout(grab, 0);
   }
 
-  function faucetFromFrame(u8) {
+  function faucetFromString(s) {
+    if (!s) return "";
+    var at = s.indexOf(FAUCET_MARK);
+    if (at < 0) return "";
+    var addr = s.substr(at + FAUCET_MARK.length, 42);
+    return /^0x[0-9a-fA-F]{40}$/.test(addr) ? addr : "";
+  }
+
+  function faucetFromFrame(u8, step) {
+    if (!u8) return "";
     var m = FAUCET_MARK;
     var n = m.length;
-    var last = u8.length - n - 42;
+    step = step || 1;
+    var last = u8.length - (step === 2 ? n * 2 + 42 * 2 : n + 42);
     for (var i = 0; i <= last; i++) {
       if (u8[i] !== 99) continue;
-      var j = 1;
-      while (j < n && u8[i + j] === m.charCodeAt(j)) j++;
-      if (j < n) continue;
-      var addr = "";
-      for (var k = 0; k < 42; k++) addr += String.fromCharCode(u8[i + n + k]);
-      return addr;
+      var ok = true;
+      if (step === 1) {
+        for (var j = 1; j < n; j++) {
+          if (u8[i + j] !== m.charCodeAt(j)) { ok = false; break; }
+        }
+        if (!ok) continue;
+        var addr = "";
+        for (var k = 0; k < 42; k++) addr += String.fromCharCode(u8[i + n + k]);
+        if (/^0x[0-9a-fA-F]{40}$/.test(addr)) return addr;
+      } else {
+        for (var j2 = 0; j2 < n; j2++) {
+          if (u8[i + j2 * 2] !== m.charCodeAt(j2) || u8[i + j2 * 2 + 1] !== 0) { ok = false; break; }
+        }
+        if (!ok) continue;
+        var addr2 = "";
+        var base = i + n * 2;
+        for (var k2 = 0; k2 < 42; k2++) {
+          if (u8[base + k2 * 2 + 1] !== 0) { ok = false; break; }
+          addr2 += String.fromCharCode(u8[base + k2 * 2]);
+        }
+        if (ok && /^0x[0-9a-fA-F]{40}$/.test(addr2)) return addr2;
+      }
     }
     return "";
   }
 
-  function onGameSocketMessage(ev) {
-    var d = ev && ev.data;
-    if (!d || typeof d === "string") return;
-    // The game page is another window, so its buffers are not this window's ArrayBuffer/Blob: check by shape.
+  function faucetFromBytes(u8) {
+    return faucetFromFrame(u8, 1) || faucetFromFrame(u8, 2);
+  }
+
+  function onGameSocketData(d) {
+    if (!d) return;
+    if (typeof d === "string") {
+      var fromText = faucetFromString(d);
+      if (fromText) showFaucet(fromText);
+      return;
+    }
     var kind = Object.prototype.toString.call(d);
+    function after(u8) {
+      var found = faucetFromBytes(u8);
+      if (found) {
+        showFaucet(found);
+        return;
+      }
+      if (u8.length >= 2 && u8[0] === 0x78 && typeof DecompressionStream !== "undefined") {
+        try {
+          var ab = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+          new Response(new Blob([ab]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer().then(function (buf) {
+            var inflated = faucetFromBytes(new Uint8Array(buf));
+            if (inflated) showFaucet(inflated);
+          }, function () {});
+        } catch (e) {}
+      }
+    }
     if (kind === "[object ArrayBuffer]") {
-      if (d.byteLength > 2048) return;
-      var found = faucetFromFrame(new Uint8Array(d));
-      if (found) showFaucet(found);
-    } else if (kind === "[object Blob]") {
-      if (d.size > 2048 || typeof d.arrayBuffer !== "function") return;
-      d.arrayBuffer().then(function (buf) {
-        var again = faucetFromFrame(new Uint8Array(buf));
-        if (again) showFaucet(again);
-      }, function () {});
+      if (d.byteLength > 2 * 1024 * 1024) return;
+      after(new Uint8Array(d));
+    } else if (kind === "[object Blob]" && typeof d.arrayBuffer === "function") {
+      if (d.size > 2 * 1024 * 1024) return;
+      d.arrayBuffer().then(function (buf) { after(new Uint8Array(buf)); }, function () {});
     }
   }
 
-  // Listen to the game's own socket (same page origin) without touching what it sends or receives.
+  function onGameSocketMessage(ev) {
+    onGameSocketData(ev && ev.data);
+  }
+
+  // Parent-side backup wrap (the early hook in the client page is the one that wins the race).
   function hookFaucetSocket() {
     if (!frame || !faucetBox) return;
     try {
       var win = frame.contentWindow;
       if (!win || !win.location || win.location.pathname.indexOf("/client/") !== 0) return;
-      if (win.__catharsisFaucetHook) return;
-      var Orig = win.WebSocket;
-      if (!Orig) return;
-      var Wrapped = function (url, protocols) {
-        var sock = protocols === undefined ? new Orig(url) : new Orig(url, protocols);
-        try { sock.addEventListener("message", onGameSocketMessage); } catch (e) {}
-        return sock;
-      };
-      Wrapped.prototype = Orig.prototype;
-      Wrapped.CONNECTING = Orig.CONNECTING;
-      Wrapped.OPEN = Orig.OPEN;
-      Wrapped.CLOSING = Orig.CLOSING;
-      Wrapped.CLOSED = Orig.CLOSED;
-      win.WebSocket = Wrapped;
-      win.__catharsisFaucetHook = true;
+      installGameSocketHook(win);
     } catch (e) {}
   }
 
@@ -379,6 +424,12 @@
       if (e.key === "Escape") hideFaucet();
     });
     window.setInterval(hookFaucetSocket, 100);
+    window.addEventListener("message", function (event) {
+      if (event.origin !== location.origin) return;
+      if (frame && event.source && event.source !== frame.contentWindow) return;
+      if (!event.data || event.data.type !== "catharsis:faucet") return;
+      showFaucet(String(event.data.addr || ""));
+    });
   }
 
   function startGame() {

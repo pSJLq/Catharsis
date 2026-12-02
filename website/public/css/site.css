@@ -1122,7 +1122,7 @@ html.is-grabbed, html.is-grabbed body { overflow: hidden; }
 .stage-faucet {
   position: absolute;
   inset: 0;
-  z-index: 5;
+  z-index: 30;
   display: none;
   place-items: start center;
   padding: 12px;
@@ -1130,7 +1130,8 @@ html.is-grabbed, html.is-grabbed body { overflow: hidden; }
   background: rgba(7, 9, 8, 0.92);
   backdrop-filter: blur(4px);
 }
-.stage-faucet.is-on { display: grid; }
+.stage-faucet[hidden] { display: none !important; }
+.stage-faucet.is-on:not([hidden]) { display: grid; }
 .stage-faucet-box {
   width: min(560px, 100%);
   padding: 18px 20px;
