@@ -1566,24 +1566,45 @@ final class WalletService {
         }
     }
 
-    /** Main-thread safe: true when the cached purse balance can reserve one more typical bag-write fee. */
-    boolean canReserve(Profile profile) {
-        if (profile == null || profile.wallet == null || profile.wallet.isBlank()) {
-            return false;
+    /**
+     * Cached purse minus STT already reserved for in-flight signatures. Null when no balance has been read yet.
+     * Main-thread safe: no RPC.
+     */
+    BigInteger cachedFreeWei(String from) {
+        if (from == null || from.isBlank()) {
+            return null;
         }
-        String from = profile.wallet;
-        BigInteger extra = typicalBagFee(from);
-        BigInteger reserved = reservedFee(from);
         BigInteger bal = cachedBalance(from);
         if (bal == null) {
             BalanceSnap snap = balanceFast.get(from.toLowerCase(Locale.ROOT));
             bal = snap == null ? null : snap.wei;
         }
         if (bal == null) {
+            return null;
+        }
+        BigInteger free = bal.subtract(reservedFee(from));
+        return free.signum() > 0 ? free : BigInteger.ZERO;
+    }
+
+    /** STT reserved for in-flight signatures from this purse. Main-thread safe: no RPC. */
+    BigInteger reservedWei(String from) {
+        return reservedFee(from);
+    }
+
+    /** Main-thread safe: true when the cached free purse can reserve one more write at the 3M gas cap. */
+    boolean canReserve(Profile profile) {
+        if (profile == null || profile.wallet == null || profile.wallet.isBlank()) {
+            return false;
+        }
+        BigInteger free = cachedFreeWei(profile.wallet);
+        if (free == null) {
             // No cached purse read yet: do not queue more writes on a guess. The first send path reads a live balance.
             return false;
         }
-        return bal.compareTo(reserved.add(extra)) >= 0;
+        // Use the same cap fee requireReserved can charge, not typicalBagFee from past receipts.
+        // typicalBagFee is often ~0.001 STT while an open write still reserves 0.0225 STT, which made
+        // canReserve stay true and the bag pipeline retry a no-gas send for minutes without telling the player.
+        return free.compareTo(oneWriteFee()) >= 0;
     }
 
     /** Gas cap x max fee for a typical SkyWord write from this purse (learned from receipts when possible). */
@@ -2067,11 +2088,13 @@ final class WalletService {
         if (profile == null || profile.wallet == null || profile.wallet.isBlank()) {
             return false;
         }
-        BigInteger bal = cachedBalance(profile.wallet);
-        if (bal == null) {
+        BigInteger free = cachedFreeWei(profile.wallet);
+        if (free == null) {
             return false;
         }
-        if (bal.compareTo(gasFeeCap()) >= 0) {
+        // oneWriteFee (the 3M cap), not gasFeeCap()/lastFeeWei: a 0.04 STT purse can look fine after a
+        // cheap receipt and still be unable to reserve the next cap-sized signature.
+        if (free.compareTo(oneWriteFee()) >= 0) {
             return false;
         }
         return !canSponsor(profile);

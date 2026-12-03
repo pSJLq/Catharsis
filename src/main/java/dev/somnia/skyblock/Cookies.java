@@ -843,10 +843,38 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
         if (wei == null) {
             wei = plugin.wallets().cachedBalance(profile.wallet);
         }
-        if (wei == null || wei.compareTo(plugin.wallets().gasFeeCap()) >= 0) {
+        if (wei != null) {
+            wei = wei.subtract(plugin.wallets().reservedWei(profile.wallet));
+            if (wei.signum() < 0) {
+                wei = BigInteger.ZERO;
+            }
+        }
+        if (wei == null || wei.compareTo(plugin.wallets().oneWriteFee()) >= 0) {
             clearOutOfStt(player);
             return;
         }
+        showDepositTitle(player, id, now);
+    }
+
+    /**
+     * Immediate centered "/deposit" + Booster title for players without a cookie, and a faucet nudge for
+     * Booster holders on the web client. Called as soon as a write is known to be unfundable.
+     */
+    void warnNeedGas(Player player) {
+        if (player == null) {
+            return;
+        }
+        Profile profile = plugin.profiles().get(player.getUniqueId());
+        if (active(profile)) {
+            if (RealIp.isEagler(player) && faucetEpisode.add(player.getUniqueId())) {
+                sendFaucetWindow(player, profile, false);
+            }
+            return;
+        }
+        showDepositTitle(player, player.getUniqueId(), System.currentTimeMillis());
+    }
+
+    private void showDepositTitle(Player player, UUID id, long now) {
         if (titled.add(id) || now / 1000L % 2L == 0L) {
             Title title = Title.title(
                     Component.text("Out of STT", SOFT_GOLD),
@@ -879,8 +907,12 @@ final class Cookies implements Listener, CommandExecutor, TabCompleter {
                     // Read off the main thread: balances and the gas price come from the node.
                     BigInteger balance = plugin.wallets().balanceWei(profile.wallet);
                     BigInteger empty = plugin.wallets().oneWriteFee();
-                    BigInteger covered = balance.compareTo(empty) >= 0 || plugin.wallets().sponsorCovers(profile) ? BigInteger.ONE : BigInteger.ZERO;
-                    faucetSeen.put(id, new BigInteger[]{balance, empty, covered});
+                    BigInteger free = balance.subtract(plugin.wallets().reservedWei(profile.wallet));
+                    if (free.signum() < 0) {
+                        free = BigInteger.ZERO;
+                    }
+                    BigInteger covered = free.compareTo(empty) >= 0 || plugin.wallets().sponsorCovers(profile) ? BigInteger.ONE : BigInteger.ZERO;
+                    faucetSeen.put(id, new BigInteger[]{free, empty, covered});
                 } catch (Exception ignored) {
                     // keep the last value
                 } finally {

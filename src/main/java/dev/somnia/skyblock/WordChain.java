@@ -2734,35 +2734,35 @@ final class WordChain implements Listener {
                 }
                 if (front != null && front.state == FLIGHT_QUEUED) {
                     Profile profile = plugin.profiles().get(id);
-                    if (noGas(front.error) && (profile == null || !plugin.wallets().canReserve(profile))) {
+                    if (noGas(front.error)) {
                         boolean others = false;
                         for (Flight flight : seat.pipe) {
-                            if (flight != front && (flight.state == FLIGHT_SENT || flight.state == FLIGHT_OK)) {
+                            if (flight.state == FLIGHT_SENT || flight.state == FLIGHT_OK) {
                                 others = true;
                                 break;
                             }
                         }
-                        if (!others) {
+                        // An unsent no-gas write cannot become sendable until reserved STT is freed or /deposit lands.
+                        // Fail and revert those actions now. Never tight-loop pumpSends: a cheaper canReserve used to
+                        // retry for minutes while inventory and blocks stayed optimistic.
+                        if (!others || profile == null || !plugin.wallets().canReserve(profile)) {
                             front.state = FLIGHT_FAILED;
                             seat.pipeFail = true;
                             for (Flight flight : seat.pipe) {
-                                if (flight != front && flight.state == FLIGHT_QUEUED) {
+                                if (flight.state == FLIGHT_QUEUED) {
                                     flight.state = FLIGHT_FAILED;
                                     if (flight.error == null) {
                                         flight.error = front.error;
                                     }
                                 }
                             }
-                        } else {
-                            Player player = plugin.getServer().getPlayer(id);
-                            if (player != null && !plugin.hold().offchain(player)) {
-                                String message = "Not enough STT for gas, use /deposit. Your items are safe; waiting for earlier signatures to land or for /deposit.";
-                                if (!message.equals(seat.bagFailTold)) {
-                                    seat.bagFailTold = message;
-                                    tell(player, message, NamedTextColor.RED);
-                                    tellFaucet(player);
-                                }
+                            if (others) {
+                                rollbackUnsent(id, seat);
+                                tellNeedGas(id, seat, "Not enough STT for gas, use /deposit. Your items are safe; waiting for earlier signatures to land or for /deposit.");
+                                return;
                             }
+                        } else {
+                            tellNeedGas(id, seat, "Not enough STT for gas, use /deposit. Your items are safe; waiting for earlier signatures to land or for /deposit.");
                             return;
                         }
                     } else if (profile != null) {
@@ -2962,6 +2962,12 @@ final class WordChain implements Listener {
                     if (!message.equals(seat.bagFailTold)) {
                         seat.bagFailTold = message;
                         tell(player, message, NamedTextColor.RED);
+                        if (noGas(error)) {
+                            tellFaucet(player);
+                            if (plugin.cookies() != null) {
+                                plugin.cookies().warnNeedGas(player);
+                            }
+                        }
                     }
                 }
             }
@@ -4561,9 +4567,49 @@ final class WordChain implements Listener {
         player.sendMessage(Component.text(text, color));
     }
 
+    private void tellNeedGas(UUID id, Seat seat, String message) {
+        Player player = plugin.getServer().getPlayer(id);
+        if (player == null || plugin.hold().offchain(player)) {
+            return;
+        }
+        if (!message.equals(seat.bagFailTold)) {
+            seat.bagFailTold = message;
+            tell(player, message, NamedTextColor.RED);
+            tellFaucet(player);
+        }
+        if (plugin.cookies() != null) {
+            plugin.cookies().warnNeedGas(player);
+        }
+    }
+
+    private void rollbackUnsent(UUID id, Seat seat) {
+        List<Flight> keep = new ArrayList<>();
+        List<Flight> failed = new ArrayList<>();
+        for (Flight flight : seat.pipe) {
+            if (flight.state == FLIGHT_FAILED) {
+                failed.add(flight);
+            } else {
+                keep.add(flight);
+            }
+        }
+        seat.pipe.clear();
+        seat.pipe.addAll(keep);
+        seat.flights = seat.pipe.size();
+        if (seat.flights == 0) {
+            seat.pipeWords = null;
+            seat.pipeFail = false;
+        }
+        for (Flight flight : failed) {
+            settleFlight(id, seat, flight);
+        }
+    }
+
     private void tellGas(Player player) {
         tell(player, "Not enough STT for gas, use /deposit.", NamedTextColor.RED);
         tellFaucet(player);
+        if (plugin.cookies() != null) {
+            plugin.cookies().warnNeedGas(player);
+        }
     }
 
     /** Players without a Booster Cookie fund their own gas: name the official faucet (no link). Cookie purses are topped up. */
