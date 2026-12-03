@@ -153,7 +153,10 @@
       var sock = protocols === undefined ? new Orig(url) : new Orig(url, protocols);
       try {
         if (loadState) loadState.wsSeen = true;
-        sock.addEventListener("open", function () { if (loadState) loadState.wsOpen = true; });
+        sock.addEventListener("open", function () {
+          if (loadState) loadState.wsOpen = true;
+          bootMark("ok");
+        });
         sock.addEventListener("message", onGameSocketMessage);
       } catch (e) {}
       return sock;
@@ -197,14 +200,20 @@
     }
     if (el > 300) { loadingStop(); return; }
     if (el > 90) {
-      loadingText(loadingStatus, "Still loading\u2026 If nothing happens, refresh the page.");
+      loadingText(loadingStatus, "Still loading\u2026 If nothing happens, press Try again.");
       loadingText(loadingHint, "A slow connection can make the first load take a few minutes.");
-      if (loadingRefresh) loadingRefresh.hidden = false;
+      if (loadingRefresh) {
+        loadingRefresh.hidden = false;
+        var tryLab = loadingRefresh.querySelector("[data-label]");
+        if (tryLab) tryLab.textContent = "Try again";
+      }
       return;
     }
     if (!loadState.frameSet) {
       loadingText(loadingStatus, "Loading Catharsis\u2026");
-      loadingText(loadingHint, HINTS_DOWNLOAD[0]);
+      loadingText(loadingHint, isPhonePlay()
+        ? "The game is large. Close other tabs first so the phone has enough memory."
+        : HINTS_DOWNLOAD[0]);
     } else if (!loadState.frameLoaded) {
       loadingText(loadingStatus, loadState.reconnect ? "Connecting to the server\u2026" : "Downloading the game\u2026");
       loadingText(loadingHint, loadState.reconnect ? "" : HINTS_DOWNLOAD[Math.floor(el / 9) % HINTS_DOWNLOAD.length]);
@@ -257,8 +266,82 @@
     loadingTick();
   }
 
+  function isPhonePlay() {
+    var ua = navigator.userAgent || "";
+    if (/iPhone|iPad|iPod|Android/i.test(ua)) return true;
+    try {
+      if ((navigator.maxTouchPoints || 0) > 1 && /Macintosh/.test(ua)) return true;
+    } catch (e) {}
+    try {
+      return !!(window.matchMedia
+        && window.matchMedia("(pointer: coarse)").matches
+        && window.matchMedia("(hover: none)").matches);
+    } catch (e2) {
+      return false;
+    }
+  }
+
+  function clientSrc(reconnect) {
+    var q = "join=" + encodeURIComponent(joinAddress);
+    if (reconnect) q += "&r=" + Date.now();
+    // Official client knobs: fewer Wasm isolates and a lower pixel ratio on phones.
+    if (isPhonePlay()) q += "&device=mobile-low&singlethread&chunkunload=capped";
+    return "/client/index.html?" + q;
+  }
+
+  var BOOT_KEY = "catharsis-boot";
+  function bootMark(state) {
+    try { sessionStorage.setItem(BOOT_KEY, JSON.stringify({ t: Date.now(), state: state })); } catch (e) {}
+  }
+  function bootRead() {
+    try { return JSON.parse(sessionStorage.getItem(BOOT_KEY) || "null"); } catch (e) { return null; }
+  }
+  function pageWasReloaded() {
+    try {
+      var entries = performance.getEntriesByType && performance.getEntriesByType("navigation");
+      if (entries && entries[0] && entries[0].type) return entries[0].type === "reload";
+      if (performance.navigation) return performance.navigation.type === 1;
+    } catch (e) {}
+    return false;
+  }
+  // A phone tab that dies mid-load is often restored with #play, which used to start the
+  // 57 MB client again immediately and loop. Hold auto-start and ask for a tap instead.
+  function shouldHoldAutoStart() {
+    var prev = bootRead();
+    var recent = prev && prev.state && prev.state !== "ok" && (Date.now() - prev.t) < 5 * 60 * 1000;
+    if (pageWasReloaded() && (recent || isPhonePlay())) return true;
+    if (recent && isPhonePlay()) return true;
+    return false;
+  }
+  function showInterrupted() {
+    if (loadingBox) {
+      loadingBox.classList.add("is-on");
+      loadingText(loadingStatus, "The page was interrupted before the game finished starting.");
+      loadingText(loadingHint, "On a phone this is often the browser running out of memory. Close other tabs, then press Play to try again.");
+      loadingText(loadingTimer, "");
+      if (loadingRefresh) {
+        loadingRefresh.hidden = false;
+        var lab = loadingRefresh.querySelector("[data-label]");
+        if (lab) lab.textContent = "Play";
+      }
+    }
+    if (stage) stage.scrollIntoView({ behavior: "auto", block: "center" });
+  }
+
+  function retryGame() {
+    if (loadingRefresh) loadingRefresh.hidden = true;
+    if (started && frame) {
+      frame.src = clientSrc(true);
+      loadingFrameStarted(true);
+      bootMark("starting");
+      grab();
+      return;
+    }
+    startGame({ force: true });
+  }
+
   if (loadingRefresh) {
-    loadingRefresh.addEventListener("click", function () { window.location.reload(); });
+    loadingRefresh.addEventListener("click", function () { retryGame(); });
   }
 
   // ---- Faucet window (Booster holders): the game sends the purse address in a short chat line; the page opens the
@@ -431,8 +514,12 @@
     });
   }
 
-  function startGame() {
+  function startGame(opts) {
     if (!stage || !frame) return;
+    if (!(opts && opts.force) && !started && !queued && shouldHoldAutoStart()) {
+      showInterrupted();
+      return;
+    }
     loadingBegin();
     if (!joinReady) {
       queued = true;
@@ -469,8 +556,9 @@
             disconnectBox.classList.remove("is-on");
             disconnectBox.hidden = true;
           }
-          frame.src = "/client/index.html?join=" + encodeURIComponent(joinAddress) + "&r=" + Date.now();
+          frame.src = clientSrc(true);
           loadingFrameStarted(true);
+          bootMark("starting");
           grab();
         });
       }
@@ -478,6 +566,7 @@
         if (event.origin !== location.origin || !frame || event.source !== frame.contentWindow) return;
         if (!event.data || event.data.type !== "catharsis:disconnected") return;
         loadingStop();
+        bootMark("disconnected");
         if (!disconnectBox) return;
         var reason = String(event.data.reason || "").trim();
         if (disconnectReason) disconnectReason.textContent = reason || "Connection to the world closed.";
@@ -489,8 +578,9 @@
           if (doc && doc.pointerLockElement && doc.exitPointerLock) doc.exitPointerLock();
         } catch (e) {}
       });
-      frame.src = "/client/index.html?join=" + encodeURIComponent(joinAddress);
+      frame.src = clientSrc(false);
       loadingFrameStarted(false);
+      bootMark("starting");
       stage.classList.add("is-live");
       releaseLauncherFocus();
     }
@@ -502,10 +592,10 @@
     var launch = event.target.closest("[data-launch]");
     if (!launch) return;
     event.preventDefault();
-    startGame();
+    startGame({ force: true });
   });
   window.addEventListener("hashchange", function () {
-    if (location.hash === "#play") startGame();
+    if (location.hash === "#play") startGame({ force: true });
   });
 
   var boundDoc = null;
@@ -760,12 +850,14 @@
       if (info && info.join) joinAddress = info.join;
       joinReady = true;
       paintStatus(!!info.online, info.online ? "World is online" : "World is offline");
-      if (queued || location.hash === "#play") startGame();
+      if (queued) startGame({ force: true });
+      else if (location.hash === "#play") startGame();
     })
     .catch(function () {
       joinReady = true;
       paintStatus(false, "Could not check the world");
-      if (queued || location.hash === "#play") startGame();
+      if (queued) startGame({ force: true });
+      else if (location.hash === "#play") startGame();
     });
 
   document.addEventListener("click", function (event) {
