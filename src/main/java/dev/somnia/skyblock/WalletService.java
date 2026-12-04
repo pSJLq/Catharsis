@@ -59,6 +59,11 @@ import java.util.function.BiConsumer;
 final class WalletService {
     private static final BigInteger GAS_LIMIT = BigInteger.valueOf(21_000L);
     private static final BigInteger GAS_CAP = BigInteger.valueOf(3_000_000L);
+    /** SkyWord3.writeGear that mints a new gear NFT (serial 0). Somnia cold SSTORE needs a higher ceiling. */
+    private static final BigInteger GEAR_MINT_GAS_CAP = BigInteger.valueOf(7_000_000L);
+    static final String GEAR_MINT_OVER_CAP =
+            "This item needs more gas than the bag can sign in one write. Your bag is unchanged.";
+    private static final String WRITE_GEAR_SELECTOR = "0xd5199042";
 
     private final SomniaSkyblockPlugin plugin;
     private final Web3j web3;
@@ -887,12 +892,16 @@ final class WalletService {
         String fromKey = from.toLowerCase(Locale.ROOT);
         BigInteger maxFee = maxFee();
         BigInteger priority = PRIORITY;
+        boolean gearMint = isWriteGear(plainData);
+        BigInteger cap = gearMint ? GEAR_MINT_GAS_CAP : GAS_CAP;
         BigInteger gas = cast ? castGas.get(fromKey) : null;
         String gasKey = cast ? null : gasKey(fromKey, to, data);
         if (!cast) {
             gas = cachedGas(gasKey);
         }
-        if (gas == null || gas.signum() <= 0 || gas.compareTo(GAS_CAP) > 0) {
+        // A gear-mint cache at or under the old 3M cap is the doomed limit that used to out-of-gas: estimate again.
+        if (gas == null || gas.signum() <= 0 || gas.compareTo(cap) > 0
+                || (gearMint && gas.compareTo(GAS_CAP) <= 0)) {
             EthEstimateGas estimated = web3.ethEstimateGas(Transaction.createEthCallTransaction(from, to, data)).send();
             if (estimated.hasError()) {
                 plugin.getLogger().warning("Estimate rejected: " + trim(estimated.getError().getMessage()));
@@ -902,24 +911,35 @@ final class WalletService {
             if (gas == null || gas.signum() <= 0) {
                 throw new IllegalStateException("Shannon rejected that signature.");
             }
-            // Shannon sometimes returns an estimate just over the 3M cap even when the write
-            // uses far less. Do not refuse the signature: paddedEstimate / the cast pad cap
-            // the signed limit at 3M and the transaction is still sent.
-            if (gas.compareTo(GAS_CAP) > 0) {
-                plugin.getLogger().info("Estimate " + gas + " is above the 3000000 cap; signing at the cap.");
-            }
-            if (cast) {
-                BigInteger padded = gas.multiply(BigInteger.valueOf(6)).divide(BigInteger.valueOf(5));
-                if (padded.compareTo(GAS_CAP) > 0) {
-                    padded = GAS_CAP;
+            if (gearMint) {
+                if (gas.compareTo(GEAR_MINT_GAS_CAP) > 0) {
+                    plugin.getLogger().warning("Estimate " + gas + " is above the 7000000 gear-mint cap; not sending.");
+                    throw new IllegalStateException(GEAR_MINT_OVER_CAP);
                 }
-                castGas.put(fromKey, padded);
+                BigInteger padded = paddedGearMintEstimate(gas);
+                plugin.getLogger().info("Gear mint estimate " + gas + "; signing at " + padded + " (cap 7000000).");
                 gas = padded;
-            } else {
-                gas = boundGas(from, to, gas, gasKey);
                 rememberGas(gasKey, gas);
+            } else {
+                // Shannon sometimes returns an estimate just over the 3M cap even when the write
+                // uses far less. Do not refuse the signature: paddedEstimate / the cast pad cap
+                // the signed limit at 3M and the transaction is still sent.
+                if (gas.compareTo(GAS_CAP) > 0) {
+                    plugin.getLogger().info("Estimate " + gas + " is above the 3000000 cap; signing at the cap.");
+                }
+                if (cast) {
+                    BigInteger padded = gas.multiply(BigInteger.valueOf(6)).divide(BigInteger.valueOf(5));
+                    if (padded.compareTo(GAS_CAP) > 0) {
+                        padded = GAS_CAP;
+                    }
+                    castGas.put(fromKey, padded);
+                    gas = padded;
+                } else {
+                    gas = boundGas(from, to, gas, gasKey);
+                    rememberGas(gasKey, gas);
+                }
             }
-        } else if (!cast) {
+        } else if (!cast && !gearMint) {
             gas = boundGas(from, to, gas, gasKey);
         }
         BigInteger fee = gas.multiply(maxFee);
@@ -1481,6 +1501,19 @@ final class WalletService {
         return padded.compareTo(GAS_CAP) > 0 ? GAS_CAP : padded;
     }
 
+    /** eth_estimateGas x1.1, never above the 7M gear-mint ceiling. Caller refuses estimates already over 7M. */
+    private BigInteger paddedGearMintEstimate(BigInteger estimated) {
+        if (estimated == null || estimated.signum() <= 0) {
+            return estimated;
+        }
+        BigInteger padded = estimated.multiply(BigInteger.valueOf(11)).divide(BigInteger.TEN);
+        return padded.compareTo(GEAR_MINT_GAS_CAP) > 0 ? GEAR_MINT_GAS_CAP : padded;
+    }
+
+    static boolean isWriteGear(String data) {
+        return data != null && data.length() >= 10 && WRITE_GEAR_SELECTOR.equalsIgnoreCase(data.substring(0, 10));
+    }
+
     /**
      * Keeps the gas limit just used for the next write of the same shape (same sender, contract, function and calldata
      * size) for GAS_TTL_MS. Somnia's estimate is already far above what a write uses, and the limit is only a ceiling.
@@ -1591,9 +1624,18 @@ final class WalletService {
         return reservedFee(from);
     }
 
-    /** Main-thread safe: true when the cached free purse can reserve one more write at the 3M gas cap. */
+    /** Main-thread safe: true when the cached free purse can reserve one more ordinary write at the 3M gas cap. */
     boolean canReserve(Profile profile) {
-        if (profile == null || profile.wallet == null || profile.wallet.isBlank()) {
+        return canReserve(profile, oneWriteFee());
+    }
+
+    /**
+     * Main-thread safe: true when the cached free purse can reserve one more write at {@code fee}.
+     * Gear-mint writes must pass the actual signed limit (see {@link #gearMintWriteFee()}); requireReserved
+     * also charges that limit at send time so a short purse fails before an out-of-gas revert.
+     */
+    boolean canReserve(Profile profile, BigInteger fee) {
+        if (profile == null || profile.wallet == null || profile.wallet.isBlank() || fee == null || fee.signum() <= 0) {
             return false;
         }
         BigInteger free = cachedFreeWei(profile.wallet);
@@ -1601,10 +1643,10 @@ final class WalletService {
             // No cached purse read yet: do not queue more writes on a guess. The first send path reads a live balance.
             return false;
         }
-        // Use the same cap fee requireReserved can charge, not typicalBagFee from past receipts.
+        // Use the fee requireReserved will charge, not typicalBagFee from past receipts.
         // typicalBagFee is often ~0.001 STT while an open write still reserves 0.0225 STT, which made
         // canReserve stay true and the bag pipeline retry a no-gas send for minutes without telling the player.
-        return free.compareTo(oneWriteFee()) >= 0;
+        return free.compareTo(fee) >= 0;
     }
 
     /** Gas cap x max fee for a typical SkyWord write from this purse (learned from receipts when possible). */
@@ -2085,16 +2127,24 @@ final class WalletService {
      * cache is optimistic (false) until a balance read lands.
      */
     boolean shortOnGas(Profile profile) {
-        if (profile == null || profile.wallet == null || profile.wallet.isBlank()) {
+        // oneWriteFee (the 3M cap for ordinary writes), not gasFeeCap()/lastFeeWei: a 0.04 STT purse can
+        // look fine after a cheap receipt and still be unable to reserve the next cap-sized signature.
+        return shortOnGas(profile, oneWriteFee());
+    }
+
+    /**
+     * Main-thread safe. Same as {@link #shortOnGas(Profile)} but compared against {@code fee}
+     * (use {@link #gearMintWriteFee()} for a writeGear mint).
+     */
+    boolean shortOnGas(Profile profile, BigInteger fee) {
+        if (profile == null || profile.wallet == null || profile.wallet.isBlank() || fee == null || fee.signum() <= 0) {
             return false;
         }
         BigInteger free = cachedFreeWei(profile.wallet);
         if (free == null) {
             return false;
         }
-        // oneWriteFee (the 3M cap), not gasFeeCap()/lastFeeWei: a 0.04 STT purse can look fine after a
-        // cheap receipt and still be unable to reserve the next cap-sized signature.
-        if (free.compareTo(oneWriteFee()) >= 0) {
+        if (free.compareTo(fee) >= 0) {
             return false;
         }
         return !canSponsor(profile);
@@ -2608,9 +2658,14 @@ final class WalletService {
         return sponsorCanTopUp();
     }
 
-    /** Gas for one write at the 3M cap and the current max fee: a purse under this has effectively no STT. */
+    /** Gas for one ordinary SkyWord write at the 3M cap and the current max fee. */
     BigInteger oneWriteFee() {
         return GAS_CAP.multiply(maxFee());
+    }
+
+    /** Gas for one writeGear mint at the 7M cap and the current max fee. requireReserved uses the signed limit. */
+    BigInteger gearMintWriteFee() {
+        return GEAR_MINT_GAS_CAP.multiply(maxFee());
     }
 
     /** True when SkyKeys says this purse's key was exported (one cached chain read). */

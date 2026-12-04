@@ -22,6 +22,8 @@ If the wallet has no STT, the node rejects the transaction or it never confirms.
 
 The plugin estimates gas and uses the network gas price (with a safety margin), capped by `chain.max-fee-gwei` in `config.yml`. Fallback RPCs are tried in order if the primary Shannon endpoint fails or is rate-limited.
 
+Ordinary bag writes (`write`, `writePacked`) cap the signed gas limit at 3,000,000. A `writeGear` call that mints a new unique item (a crafted pickaxe, axe or bucket, or a starter Water/Lava Bucket that has not been minted yet) signs at the node estimate × 1.1, up to 7,000,000, and reserves that limit from the purse. If the estimate itself is above 7,000,000, the write is not sent and the bag is rolled back at once.
+
 Typical play on testnet is on the order of about 1–2 STT per hour, depending on how fast you gather and trade. That figure will move with gas price and with how many actions you send.
 
 ## Operators

@@ -2848,7 +2848,7 @@ final class WordChain implements Listener {
         }
         seat.bagBusy = false;
         Player online = plugin.getServer().getPlayer(id);
-        if (trusted && done < batches.size() && online != null && !plugin.hold().offchain(online) && seat.trustFails < 2 && !noGas(error)) {
+        if (trusted && done < batches.size() && online != null && !plugin.hold().offchain(online) && seat.trustFails < 2 && !noGas(error) && !overGasCap(error)) {
             // Retry before any rollback: keep the live bag and the pending world changes, sign again with a fresh nonce.
             for (int i = 0; i < done; i++) {
                 applyBatch(seat.words, batches.get(i));
@@ -2877,7 +2877,7 @@ final class WordChain implements Listener {
             // back" now would hand back things that are already in the signed bag (stash claim, refunds): a dupe.
             // Keep the live bag and sign the rest once the purse can pay; never report this write as rolled back.
             boolean gas = noGas(error);
-            if (online != null && !plugin.hold().offchain(online) && (gas || seat.trustFails < 30)) {
+            if (!overGasCap(error) && online != null && !plugin.hold().offchain(online) && (gas || seat.trustFails < 30)) {
                 for (int i = 0; i < done; i++) {
                     applyBatch(seat.words, batches.get(i));
                 }
@@ -2958,6 +2958,8 @@ final class WordChain implements Listener {
                             ? "The purse could not clear the old bag. Rejoin when it can pay the gas."
                             : noGas(error)
                             ? gasFailMessage(id, breaks.isEmpty() && places.isEmpty())
+                            : overGasCap(error)
+                            ? WalletService.GEAR_MINT_OVER_CAP
                             : "Could not sign that inventory change: " + blame(error) + " Your bag is back to the last signed state.";
                     if (!message.equals(seat.bagFailTold)) {
                         seat.bagFailTold = message;
@@ -5502,6 +5504,11 @@ final class WordChain implements Listener {
     static boolean noGas(Exception exception) {
         String m = exception == null || exception.getMessage() == null ? "" : exception.getMessage().toLowerCase(java.util.Locale.ROOT);
         return m.contains("purse has") || m.contains("insufficient funds") || m.contains("insufficient balance");
+    }
+
+    static boolean overGasCap(Exception exception) {
+        String m = exception == null || exception.getMessage() == null ? "" : exception.getMessage();
+        return m.contains("needs more gas than the bag can sign");
     }
 
     private static boolean isPendingReceipt(Exception exception) {
