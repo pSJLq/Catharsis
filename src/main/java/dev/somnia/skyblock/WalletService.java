@@ -111,6 +111,7 @@ final class WalletService {
         final BigInteger maxFee;
         final BigInteger value;
         final String gasKey;
+        final long at = System.currentTimeMillis();
 
         OpenTx(String hash, String raw, String from, String to, String data, BigInteger nonce,
                BigInteger gasLimit, BigInteger maxFee, BigInteger value, String gasKey) {
@@ -1037,6 +1038,9 @@ final class WalletService {
             return null;
         }
         TransactionReceipt receipt = found.get();
+        // A mined tx (status 1 or revert) no longer holds gas in reserve. Without this the skill batches that poll
+        // here left every applyXp reserved forever and the purse looked empty (Out of STT with 1.6 STT in it).
+        forgetOpen(hash);
         if (!receipt.isStatusOK()) {
             throw new IllegalStateException("Shannon reverted the signature.");
         }
@@ -1575,6 +1579,8 @@ final class WalletService {
         rawByHash.remove(hash);
     }
 
+    private static final long RESERVE_MAX_MS = 10 * 60_000L;
+
     private BigInteger reservedFee(String from) {
         if (from == null || from.isBlank()) {
             return BigInteger.ZERO;
@@ -1582,7 +1588,9 @@ final class WalletService {
         String key = from.toLowerCase(Locale.ROOT);
         BigInteger sum = BigInteger.ZERO;
         for (OpenTx tx : openByHash.values()) {
-            if (key.equals(tx.from)) {
+            // A write with no receipt after 10 minutes is not holding gas any more (dropped or abandoned): never let
+            // one stuck entry make a funded purse look empty.
+            if (key.equals(tx.from) && System.currentTimeMillis() - tx.at < RESERVE_MAX_MS) {
                 sum = sum.add(tx.fee());
             }
         }
@@ -2210,6 +2218,8 @@ final class WalletService {
         while (System.currentTimeMillis() < deadline) {
             var found = web3.ethGetTransactionReceipt(hash).send().getTransactionReceipt();
             if (found.isPresent()) {
+                // Mined: release its reserved gas (this poller never went through the receipt pump).
+                forgetOpen(hash);
                 return found.get();
             }
             Thread.sleep(60L);
